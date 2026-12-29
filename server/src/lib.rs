@@ -917,6 +917,19 @@ pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> 
             "/{infoHash}/{fileIdx}/subtitles.vtt",
             get(routes::subtitles::get_subtitles_vtt),
         )
+        .route(
+            "/{infoHash}/{fileIdx}/subtitles.{ext}",
+            get(routes::subtitles::get_subtitles_ext),
+        )
+        .route(
+            "/{infoHash}/{fileIdx}/sidecarSubtitles",
+            get(routes::subtitles::sidecar_subtitles),
+        )
+        .route("/cache/summary", get(cache_cleaner::get_cache_summary))
+        .route(
+            "/cache/purge",
+            axum::routing::post(cache_cleaner::purge_cache_file),
+        )
         .route("/opensubHash", get(routes::subtitles::opensub_hash))
         .route(
             "/opensubHash/{infoHash}/{fileIdx}",
@@ -1062,6 +1075,7 @@ fn is_sensitive_control_path(path: &str) -> bool {
         || path == "/yt"
         || path.starts_with("/yt/")
         || path.starts_with("/diagnostics")
+        || path.starts_with("/cache")
         || path.starts_with("/proxy")
         || path.starts_with("/ftp")
         || path.starts_with("/casting/transcode")

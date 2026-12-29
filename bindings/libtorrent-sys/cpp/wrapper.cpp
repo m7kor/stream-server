@@ -212,8 +212,8 @@ static void apply_streaming_performance_settings(lt::settings_pack &pack) {
   // 2.1 raised these defaults. The larger outbound ceiling is also used by
   // libtorrent's high-performance preset and avoids clipping high-BDP peers;
   // the inbound value preserves enough upload pipeline for reciprocity.
-  pack.set_int(lt::settings_pack::max_out_request_queue, 1500);
-  pack.set_int(lt::settings_pack::max_allowed_in_request_queue, 2000);
+  pack.set_int(lt::settings_pack::max_out_request_queue, 3000);
+  pack.set_int(lt::settings_pack::max_allowed_in_request_queue, 4000);
   pack.set_int(lt::settings_pack::request_queue_time, 3);
   pack.set_int(lt::settings_pack::unchoke_slots_limit, 20);
   pack.set_int(lt::settings_pack::alert_queue_size, 10000);

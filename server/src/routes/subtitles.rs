@@ -132,36 +132,48 @@ pub async fn get_subtitles_vtt(
     State(state): State<AppState>,
     Path((info_hash, file_idx)): Path<(String, usize)>,
 ) -> Response {
+    get_subtitles_ext(State(state), Path((info_hash, file_idx, "vtt".to_owned()))).await
+}
+
+pub async fn get_subtitles_ext(
+    State(state): State<AppState>,
+    Path((info_hash, file_idx, ext)): Path<(String, usize, String)>,
+) -> Response {
+    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    if !matches!(ext.as_str(), "vtt" | "srt" | "ass" | "ssa") {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            format!("Unsupported subtitle extension: {ext}"),
+        )
+            .into_response();
+    }
+    let info_hash = info_hash.to_ascii_lowercase();
     if let Some(engine) = state.stream_engine().get_engine(&info_hash).await {
         // Check if this is an embedded subtitle track ID (>= 1000)
         // For embedded subs, file_idx is actually the ID from find_subtitle_tracks
         // We need to find the main video file index for extraction
         if file_idx >= 1000 {
-            // Find the main video file (largest file)
             let files = engine.handle.get_files().await;
             if let Some((main_file_idx, _)) = files.iter().enumerate().max_by_key(|(_, f)| f.length)
             {
-                // Determine track ID (offset by 1000)
                 let track_id = file_idx;
-
                 match engine
                     .extract_embedded_subtitle(main_file_idx, track_id)
                     .await
                 {
                     Ok(content) => {
-                        // FFmpeg output is already VTT, but let's run it through our parser
-                        // to ensure consistent styling if needed, or just return as is.
-                        // For now, return as is since ffmpeg does a decent job.
                         return Response::builder()
-                            .header("content-type", "text/vtt")
+                            .header("content-type", "text/vtt; charset=utf-8")
+                            .header("x-content-type-options", "nosniff")
                             .body(axum::body::Body::from(content))
                             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                     }
                     Err(e) => {
-                        return Response::builder()
-                            .status(500)
-                            .body(axum::body::Body::from(format!("Extraction failed: {}", e)))
-                            .unwrap();
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Extraction failed: {e}"),
+                        )
+                            .into_response();
                     }
                 }
             }
@@ -179,12 +191,9 @@ pub async fn get_subtitles_vtt(
                 && (bytes.len() as u64) <= MAX_SUBTITLE_BYTES
             {
                 let content = String::from_utf8_lossy(&bytes);
-                let vtt_content = enginefs::subtitles::convert_to_vtt(&content);
-
-                return Response::builder()
-                    .header("content-type", "text/vtt")
-                    .body(axum::body::Body::from(vtt_content))
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                if let Some(response) = subtitle_proxy_response(&ext, &content, 0) {
+                    return response;
+                }
             }
         }
     }
@@ -192,6 +201,201 @@ pub async fn get_subtitles_vtt(
         .status(404)
         .body(axum::body::Body::empty())
         .unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response())
+}
+
+/// Pure, read-only discovery of external sidecar subtitle files belonging to
+/// a specific episode inside a torrent pack. Does NOT mutate piece priorities
+/// or spawn `ffprobe`.
+pub async fn sidecar_subtitles(
+    State(state): State<AppState>,
+    Path((info_hash, file_idx)): Path<(String, usize)>,
+) -> impl IntoResponse {
+    if !crate::net_security::is_valid_info_hash(&info_hash) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid infoHash", "subtitles": [] })),
+        );
+    }
+    let info_hash = info_hash.to_ascii_lowercase();
+    let Some(engine) = state.stream_engine().get_engine(&info_hash).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Engine not found", "subtitles": [] })),
+        );
+    };
+    let files = engine
+        .handle
+        .get_files()
+        .await
+        .into_iter()
+        .map(|f| f.name)
+        .collect::<Vec<_>>();
+    let matches = match_sidecar_subtitles(&files, file_idx);
+    let subtitles: Vec<serde_json::Value> = matches
+        .into_iter()
+        .map(|item| {
+            let route_ext = match item.ext.as_str() {
+                "ass" => "ass",
+                "ssa" => "ssa",
+                _ => "vtt",
+            };
+            json!({
+                "id": format!("sidecar:{info_hash}:{}", item.file_idx),
+                "fileIdx": item.file_idx,
+                "name": item.display_name,
+                "lang": item.lang,
+                "url": format!("/{info_hash}/{}/subtitles.{route_ext}", item.file_idx),
+            })
+        })
+        .collect();
+    (StatusCode::OK, Json(json!({ "subtitles": subtitles })))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SidecarMatch {
+    file_idx: usize,
+    display_name: String,
+    lang: Option<String>,
+    ext: String,
+}
+
+fn match_sidecar_subtitles(files: &[String], video_file_idx: usize) -> Vec<SidecarMatch> {
+    const MAX_SIDECARS: usize = 50;
+    const SIDECAR_EXTS: &[&str] = &["srt", "vtt", "ass", "ssa"];
+
+    let Some(video_path) = files.get(video_file_idx) else {
+        return Vec::new();
+    };
+    let normalized_video = video_path.replace('\\', "/");
+    let (video_dir, video_file_name) = normalized_video
+        .rsplit_once('/')
+        .unwrap_or(("", normalized_video.as_str()));
+    let video_stem = video_file_name
+        .rsplit_once('.')
+        .map_or(video_file_name, |(stem, _)| stem)
+        .to_ascii_lowercase();
+    if video_stem.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matches = Vec::new();
+    for (idx, raw_sub) in files.iter().enumerate() {
+        if idx == video_file_idx {
+            continue;
+        }
+        let normalized_sub = raw_sub.replace('\\', "/");
+        let (sub_dir, sub_file_name) = normalized_sub
+            .rsplit_once('/')
+            .unwrap_or(("", normalized_sub.as_str()));
+        let Some((sub_stem_raw, ext_raw)) = sub_file_name.rsplit_once('.') else {
+            continue;
+        };
+        let ext = ext_raw.to_ascii_lowercase();
+        if !SIDECAR_EXTS.contains(&ext.as_str()) {
+            continue;
+        }
+        let sub_stem = sub_stem_raw.to_ascii_lowercase();
+
+        let same_dir = sub_dir.eq_ignore_ascii_case(video_dir);
+        let in_subs_subdir = {
+            let prefix = if video_dir.is_empty() {
+                String::new()
+            } else {
+                format!("{video_dir}/")
+            };
+            let rel = sub_dir
+                .strip_prefix(&prefix)
+                .unwrap_or(sub_dir)
+                .to_ascii_lowercase();
+            same_dir
+                || rel == "subs"
+                || rel == "subtitles"
+                || rel == format!("subs/{video_stem}")
+                || rel == format!("subtitles/{video_stem}")
+        };
+        if !in_subs_subdir {
+            continue;
+        }
+
+        let in_episode_folder = {
+            let sub_dir_lower = sub_dir.to_ascii_lowercase();
+            sub_dir_lower.ends_with(&format!("/{video_stem}"))
+                || sub_dir_lower == format!("subs/{video_stem}")
+                || sub_dir_lower == format!("subtitles/{video_stem}")
+        };
+        let stem_matches = sub_stem == video_stem
+            || sub_stem.strip_prefix(&video_stem).is_some_and(|rest| {
+                matches!(rest.chars().next(), Some('.' | '_' | '-' | ' ' | '[' | '('))
+            });
+        if !stem_matches && !in_episode_folder {
+            continue;
+        }
+
+        let lang_hint = if stem_matches {
+            sub_stem_raw.get(video_stem.len()..).unwrap_or(sub_stem_raw)
+        } else {
+            sub_stem_raw
+        };
+        let lang = infer_subtitle_language(lang_hint)
+            .or_else(|| infer_subtitle_language(sub_stem_raw))
+            .map(ToOwned::to_owned);
+        matches.push(SidecarMatch {
+            file_idx: idx,
+            display_name: sub_file_name.to_owned(),
+            lang,
+            ext,
+        });
+    }
+
+    matches.sort_by(|a, b| {
+        let rank = |lang: Option<&str>| match lang {
+            Some("ara") => 0,
+            Some("eng") => 1,
+            Some(_) => 2,
+            None => 3,
+        };
+        rank(a.lang.as_deref())
+            .cmp(&rank(b.lang.as_deref()))
+            .then_with(|| {
+                a.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase())
+            })
+    });
+    matches.truncate(MAX_SIDECARS);
+    matches
+}
+
+fn infer_subtitle_language(raw: &str) -> Option<&'static str> {
+    for token in raw
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+    {
+        let code = match token.to_ascii_lowercase().as_str() {
+            "ar" | "ara" | "arabic" => Some("ara"),
+            "en" | "eng" | "english" => Some("eng"),
+            "fr" | "fra" | "fre" | "french" => Some("fre"),
+            "es" | "spa" | "spanish" => Some("spa"),
+            "de" | "deu" | "ger" | "german" => Some("ger"),
+            "it" | "ita" | "italian" => Some("ita"),
+            "pt" | "por" | "portuguese" => Some("por"),
+            "ru" | "rus" | "russian" => Some("rus"),
+            "ja" | "jpn" | "japanese" => Some("jpn"),
+            "ko" | "kor" | "korean" => Some("kor"),
+            "zh" | "zho" | "chi" | "chinese" | "chs" | "cht" => Some("zho"),
+            "tr" | "tur" | "turkish" => Some("tur"),
+            "fa" | "fas" | "per" | "persian" | "farsi" => Some("fas"),
+            "he" | "heb" | "hebrew" => Some("heb"),
+            "hi" | "hin" | "hindi" => Some("hin"),
+            "nl" | "nld" | "dut" | "dutch" => Some("nld"),
+            "pl" | "pol" | "polish" => Some("pol"),
+            _ => None,
+        };
+        if code.is_some() {
+            return code;
+        }
+    }
+    None
 }
 
 #[derive(serde::Deserialize)]
@@ -364,5 +568,24 @@ mod tests {
         );
 
         assert!(subtitle_proxy_response("exe", "nope", 0).is_none());
+    }
+
+    #[test]
+    fn sidecar_matcher_picks_only_matching_episode_subtitles_and_infers_lang() {
+        let files = vec![
+            "Show/S01/Ep01.mp4".to_owned(),
+            "Show/S01/Ep01.ar.ass".to_owned(),
+            "Show/S01/Subs/Ep01/English.srt".to_owned(),
+            "Show/S01/Ep02.ar.srt".to_owned(),
+            "Show/S01/Ep010.srt".to_owned(),
+            "Show/S01/Ep01.nfo".to_owned(),
+        ];
+        let matched = super::match_sidecar_subtitles(&files, 0);
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].file_idx, 1);
+        assert_eq!(matched[0].lang.as_deref(), Some("ara"));
+        assert_eq!(matched[0].ext, "ass");
+        assert_eq!(matched[1].file_idx, 2);
+        assert_eq!(matched[1].lang.as_deref(), Some("eng"));
     }
 }

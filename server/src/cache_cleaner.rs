@@ -285,3 +285,180 @@ async fn remove_empty_parents(mut dir: &std::path::Path, root: &std::path::Path)
         dir = parent;
     }
 }
+
+#[derive(serde::Serialize)]
+pub struct CacheFileEntry {
+    pub path: String,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: u64,
+    #[serde(rename = "modifiedAt")]
+    pub modified_at: u64,
+}
+
+#[derive(serde::Serialize)]
+pub struct CacheSummary {
+    #[serde(rename = "totalBytes")]
+    pub total_bytes: u64,
+    #[serde(rename = "limitBytes")]
+    pub limit_bytes: u64,
+    #[serde(rename = "fileCount")]
+    pub file_count: usize,
+    #[serde(rename = "largestFiles")]
+    pub largest_files: Vec<CacheFileEntry>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct PurgeCacheRequest {
+    pub path: String,
+}
+
+pub async fn get_cache_summary(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> impl IntoResponse {
+    let limit_bytes = state.settings.read().await.cache_size.max(0.0) as u64;
+    let root = state.engine.download_dir.clone();
+    let mut total_bytes = 0u64;
+    let mut file_count = 0usize;
+    let mut entries_list = Vec::new();
+    if root.exists() {
+        for entry in walkdir::WalkDir::new(&root).into_iter().flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.components().any(|c| c.as_os_str() == ".metadata") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let size_bytes = meta.len();
+            let modified_at = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            total_bytes = total_bytes.saturating_add(size_bytes);
+            file_count += 1;
+            if let Ok(rel) = path.strip_prefix(&root) {
+                entries_list.push(CacheFileEntry {
+                    path: rel.to_string_lossy().replace('\\', "/"),
+                    size_bytes,
+                    modified_at,
+                });
+            }
+        }
+    }
+    entries_list.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    entries_list.truncate(10);
+    axum::Json(CacheSummary {
+        total_bytes,
+        limit_bytes,
+        file_count,
+        largest_files: entries_list,
+    })
+}
+
+fn validate_relative_cache_path(raw: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let path = std::path::Path::new(trimmed);
+    if path.is_absolute() {
+        return None;
+    }
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                if part == ".metadata" {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(path.to_path_buf())
+}
+
+pub async fn purge_cache_file(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::Json(payload): axum::Json<PurgeCacheRequest>,
+) -> impl IntoResponse {
+    use axum::http::StatusCode;
+    let Some(rel) = validate_relative_cache_path(&payload.path) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "Invalid relative cache path" })),
+        );
+    };
+    let root = match std::fs::canonicalize(&state.engine.download_dir) {
+        Ok(root) => root,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "error": "Cache directory not found" })),
+            );
+        }
+    };
+    let target = match std::fs::canonicalize(root.join(&rel)) {
+        Ok(target) => target,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "error": "Cached file not found" })),
+            );
+        }
+    };
+    if !target.starts_with(&root) || !target.is_file() {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({ "error": "Path escapes cache root" })),
+        );
+    }
+    for (_, stats) in state.engine.get_all_statistics().await {
+        for file in stats.files {
+            if let Ok(active_path) = std::fs::canonicalize(root.join(&file.path))
+                && active_path == target
+            {
+                return (
+                    StatusCode::CONFLICT,
+                    axum::Json(serde_json::json!({ "error": "File is currently in use" })),
+                );
+            }
+        }
+    }
+    let freed_bytes = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+    if let Err(error) = tokio::fs::remove_file(&target).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        );
+    }
+    if let Some(parent) = target.parent() {
+        remove_empty_parents(parent, &root).await;
+    }
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({ "freedBytes": freed_bytes })),
+    )
+}
+
+use axum::response::IntoResponse;
+
+#[cfg(test)]
+mod tests {
+    use super::validate_relative_cache_path;
+
+    #[test]
+    fn rejects_traversal_absolute_and_metadata_paths() {
+        assert!(validate_relative_cache_path("../secret").is_none());
+        assert!(validate_relative_cache_path("show/../../secret").is_none());
+        assert!(validate_relative_cache_path("/etc/passwd").is_none());
+        assert!(validate_relative_cache_path(r"C:\Windows\System32\cmd.exe").is_none());
+        assert!(validate_relative_cache_path(".metadata/foo.meta").is_none());
+        assert!(validate_relative_cache_path("").is_none());
+        assert!(validate_relative_cache_path("Show/Ep01.mkv").is_some());
+    }
+}

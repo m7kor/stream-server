@@ -78,7 +78,12 @@ impl Client {
         let addr = format!("{}:{}", host, port);
         tracing::debug!("Connecting to NNTP server at {}", addr);
 
-        let tcp = TcpStream::connect(&addr).await?;
+        let tcp = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            connect_public_nntp(host, port),
+        )
+        .await
+        .map_err(|_| anyhow!("Timed out connecting to NNTP server {addr}"))??;
 
         let stream = if ssl {
             let connector = native_tls::TlsConnector::builder().build()?;
@@ -111,6 +116,9 @@ impl Client {
     }
 
     pub async fn authenticate(&mut self, user: &str, pass: &str) -> Result<()> {
+        if contains_crlf(user) || contains_crlf(pass) {
+            return Err(anyhow!("Invalid control characters in NNTP credentials"));
+        }
         self.send_command(&format!("AUTHINFO USER {}", user))
             .await?;
         let response = self.read_response().await?;
@@ -138,6 +146,9 @@ impl Client {
     // We will implement body fetch by Message-ID.
 
     pub async fn fetch_body(&mut self, message_id: &str) -> Result<Vec<u8>> {
+        if contains_crlf(message_id) {
+            return Err(anyhow!("Invalid control characters in NNTP message ID"));
+        }
         // Encapsulate ID in <> if not present
         let msg_id = if message_id.starts_with('<') {
             message_id.to_string()
@@ -152,17 +163,26 @@ impl Client {
             return Err(anyhow!("Failed to fetch body for {}: {}", msg_id, response));
         }
 
-        // Read until .\r\n
+        // Read until .\r\n with a hard size limit to prevent OOM.
+        const MAX_NNTP_BODY_BYTES: usize = 16 * 1024 * 1024;
         let mut body = Vec::new();
         loop {
             let mut line = String::new();
-            let bytes_read = self.stream.read_line(&mut line).await?;
+            let bytes_read = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                self.stream.read_line(&mut line),
+            )
+            .await
+            .map_err(|_| anyhow!("Timed out reading NNTP article body"))??;
             if bytes_read == 0 {
                 break; // EOF
             }
 
             if line == ".\r\n" {
                 break;
+            }
+            if body.len().saturating_add(line.len()) > MAX_NNTP_BODY_BYTES {
+                return Err(anyhow!("NNTP article body exceeded maximum allowed size"));
             }
 
             // Dot-unstuffing: If line starts with .., remove first dot
@@ -185,8 +205,36 @@ impl Client {
 
     async fn read_response(&mut self) -> Result<String> {
         let mut line = String::new();
-        self.stream.read_line(&mut line).await?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.stream.read_line(&mut line),
+        )
+        .await
+        .map_err(|_| anyhow!("Timed out waiting for NNTP response"))??;
         // pop \r\n
         Ok(line.trim_end().to_string())
     }
+}
+
+fn contains_crlf(value: &str) -> bool {
+    value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+async fn connect_public_nntp(host: &str, port: u16) -> Result<TcpStream> {
+    let synthetic = url::Url::parse(&format!("http://{host}:{port}/"))
+        .map_err(|_| anyhow!("Invalid NNTP host"))?;
+    let addrs = crate::net_security::resolve_public_addrs(&synthetic)
+        .await
+        .map_err(|e| anyhow!("NNTP target rejected: {e}"))?;
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(anyhow!(
+        "Failed to connect to validated NNTP address: {:?}",
+        last_err
+    ))
 }

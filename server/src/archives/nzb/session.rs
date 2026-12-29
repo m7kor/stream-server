@@ -34,15 +34,28 @@ impl NzbSession {
     pub async fn new(key: String, config: NzbConfig, nzb_content: String) -> Result<Self> {
         let nzb = super::parser::parse_nzb_xml(&nzb_content)?;
 
-        let total_connections: usize = config.servers.iter().map(|s| s.connections as usize).sum();
+        const MAX_CONNECTIONS_PER_SERVER: usize = 32;
+        const MAX_TOTAL_CONNECTIONS: usize = 64;
+        let total_connections: usize = config
+            .servers
+            .iter()
+            .map(|s| (s.connections as usize).clamp(1, MAX_CONNECTIONS_PER_SERVER))
+            .sum::<usize>()
+            .clamp(1, MAX_TOTAL_CONNECTIONS);
         let (tx, rx) = async_channel::bounded(total_connections);
 
         let config_clone = config.clone();
         let tx_clone = tx.clone();
 
         tokio::spawn(async move {
+            let mut spawned = 0usize;
             for server in &config_clone.servers {
-                for _ in 0..server.connections {
+                let per_server = (server.connections as usize).clamp(1, MAX_CONNECTIONS_PER_SERVER);
+                for _ in 0..per_server {
+                    if spawned >= total_connections {
+                        return;
+                    }
+                    spawned += 1;
                     match NntpClient::connect(&server.host, server.port, server.ssl).await {
                         Ok(mut client) => {
                             if let (Some(u), Some(p)) = (&server.user, &server.pass)

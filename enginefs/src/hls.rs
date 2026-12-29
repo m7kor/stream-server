@@ -223,7 +223,12 @@ impl HlsEngine {
         analyzeduration: u64,
         probesize: u64,
     ) -> Result<ProbeResult> {
+        if file_path.starts_with('-') {
+            return Err(anyhow::anyhow!("Refusing option-like probe input"));
+        }
         let mut cmd = Command::new("ffmpeg");
+        cmd.kill_on_drop(true);
+        cmd.args(["-protocol_whitelist", "http,https,tcp,tls,crypto,file,pipe"]);
         cmd.arg("-analyzeduration").arg(analyzeduration.to_string());
         cmd.arg("-probesize").arg(probesize.to_string());
         cmd.arg("-i").arg(file_path);

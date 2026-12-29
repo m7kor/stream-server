@@ -23,12 +23,8 @@ const ALLOWED_CUSTOM_REQ_HEADERS: &[&str] = &[
     "user-agent",
 ];
 
-const ALLOWED_CUSTOM_RES_HEADERS: &[&str] = &[
-    "accept-ranges",
-    "cache-control",
-    "content-disposition",
-    "content-type",
-];
+const ALLOWED_CUSTOM_RES_HEADERS: &[&str] =
+    &["accept-ranges", "cache-control", "content-disposition"];
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/{*rest}", any(proxy_handler))
@@ -140,7 +136,6 @@ pub async fn proxy_handler(
         return (StatusCode::BAD_REQUEST, "Unsupported proxy URL scheme").into_response();
     }
 
-    let likely_playlist = url.path().ends_with(".m3u8") || url.path().ends_with(".m3u");
     let mut upstream_headers = HeaderMap::new();
     let allowed_req_headers = [
         "accept",
@@ -156,10 +151,9 @@ pub async fn proxy_handler(
             upstream_headers.insert(header_name, value.clone());
         }
     }
-    // Only forward Accept-Encoding when we are not going to rewrite a playlist body.
-    if !likely_playlist && let Some(value) = headers.get(header::ACCEPT_ENCODING) {
-        upstream_headers.insert(header::ACCEPT_ENCODING, value.clone());
-    }
+    // Never forward Accept-Encoding: reqwest is built without gzip/brotli
+    // auto-decompression, so compressed playlists without `.m3u8` suffix
+    // would be corrupted by UTF-8 rewriting.
     for (name, value) in &custom_headers {
         if let (Ok(header_name), Ok(header_value)) = (
             HeaderName::from_bytes(name.as_bytes()),
@@ -310,7 +304,8 @@ mod tests {
         assert!(!is_allowed_custom_req_header("X-Stremio-Token"));
         assert!(!is_allowed_custom_req_header("Transfer-Encoding"));
 
-        assert!(is_allowed_custom_res_header("Content-Type"));
+        assert!(is_allowed_custom_res_header("Cache-Control"));
+        assert!(!is_allowed_custom_res_header("Content-Type"));
         assert!(!is_allowed_custom_res_header("Set-Cookie"));
         assert!(!is_allowed_custom_res_header("Access-Control-Allow-Origin"));
         assert!(!is_allowed_custom_res_header("Location"));

@@ -154,9 +154,8 @@ pub async fn get_subtitles_vtt(
                         // For now, return as is since ffmpeg does a decent job.
                         return Response::builder()
                             .header("content-type", "text/vtt")
-                            .header("access-control-allow-origin", "*")
                             .body(axum::body::Body::from(content))
-                            .unwrap();
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                     }
                     Err(e) => {
                         return Response::builder()
@@ -168,26 +167,31 @@ pub async fn get_subtitles_vtt(
             }
         }
 
-        // Regular external file handling
-        if let Some(mut file) = engine.get_file(file_idx, 0, 0).await {
-            let mut content = String::new();
-            if file.read_to_string(&mut content).await.is_ok() {
-                // Use the new subtitle parser which handles SRT, ASS, and VTT
-                // with proper styling preservation
+        // Regular external file handling (capped to prevent OOM on video indices)
+        if let Some(file) = engine.get_file(file_idx, 0, 0).await {
+            const MAX_SUBTITLE_BYTES: u64 = 10 * 1024 * 1024;
+            let mut bytes = Vec::new();
+            if file
+                .take(MAX_SUBTITLE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .is_ok()
+                && (bytes.len() as u64) <= MAX_SUBTITLE_BYTES
+            {
+                let content = String::from_utf8_lossy(&bytes);
                 let vtt_content = enginefs::subtitles::convert_to_vtt(&content);
 
                 return Response::builder()
                     .header("content-type", "text/vtt")
-                    .header("access-control-allow-origin", "*")
                     .body(axum::body::Body::from(vtt_content))
-                    .unwrap();
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
         }
     }
     Response::builder()
         .status(404)
         .body(axum::body::Body::empty())
-        .unwrap()
+        .unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response())
 }
 
 #[derive(serde::Deserialize)]

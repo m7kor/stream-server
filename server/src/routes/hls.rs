@@ -99,7 +99,8 @@ pub async fn probe_by_url(
         .stream_engine()
         .refresh_hls_playback(&info_hash, file_idx, "hls-probe-url")
         .await;
-    let probe = match engine.get_probe_result(file_idx, &media_url).await {
+    let internal_url = hls_stream_url(&state.base_url, &info_hash, file_idx);
+    let probe = match engine.get_probe_result(file_idx, &internal_url).await {
         Ok(p) => p,
         Err(e) => {
             return (
@@ -169,7 +170,8 @@ pub async fn master_playlist_by_url(
         state.stream_engine().focus_torrent(&info_hash).await;
     }
 
-    let probe = match engine.get_probe_result(file_idx, &media_url).await {
+    let internal_url = hls_stream_url(&state.base_url, &info_hash, file_idx);
+    let probe = match engine.get_probe_result(file_idx, &internal_url).await {
         Ok(p) => p,
         Err(e) => {
             return (
@@ -758,7 +760,8 @@ pub async fn get_tracks_by_url(State(state): State<AppState>, Path(url): Path<St
         .stream_engine()
         .refresh_hls_playback(&info_hash, file_idx, "hls-tracks-url")
         .await;
-    let probe = match engine.get_probe_result(file_idx, &media_url).await {
+    let internal_url = hls_stream_url(&state.base_url, &info_hash, file_idx);
+    let probe = match engine.get_probe_result(file_idx, &internal_url).await {
         Ok(probe) => probe,
         Err(err) => {
             tracing::warn!(error = %err, path = media_url.split('?').next(), "tracks probe failed");

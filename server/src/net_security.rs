@@ -55,7 +55,7 @@ impl std::error::Error for NetSecurityError {}
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
+            let [a, b, c, ..] = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
@@ -64,6 +64,12 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
                 || v4.is_broadcast()
                 // RFC 6598 Shared Address Space (CGNAT): 100.64.0.0/10
                 || (a == 100 && (64..=127).contains(&b))
+                // RFC 6890 IETF Protocol Assignments: 192.0.0.0/24
+                || (a == 192 && b == 0 && c == 0)
+                // RFC 5737 Documentation ranges: 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24
+                || (a == 192 && b == 0 && c == 2)
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
                 // RFC 2544 Benchmarking: 198.18.0.0/15
                 || (a == 198 && (b == 18 || b == 19))
                 // RFC 1112 Reserved for future use: 240.0.0.0/4
@@ -85,6 +91,16 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
                 || (segs[0] & 0xffc0) == 0xfe80
                 // Documentation prefix (2001:db8::/32)
                 || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                // Discard-Only (100::/64)
+                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+                // Teredo (2001::/32)
+                || (segs[0] == 0x2001 && segs[1] == 0)
+                // 6to4 (2002::/16)
+                || segs[0] == 0x2002
+                // NAT64 (64:ff9b::/96 and 64:ff9b:1::/48)
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && (segs[2] == 0 || segs[2] == 1))
+                // Deprecated IPv4-compatible (::/96)
+                || (segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
         }
     }
 }

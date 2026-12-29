@@ -461,7 +461,10 @@ pub async fn update_settings(state: &AppState, payload: &Value) -> anyhow::Resul
         if let Some(v) = obj.get("cacheSize") {
             if v.is_null() {
                 settings.cache_size = 0.0;
-            } else if let Some(n) = v.as_f64() {
+            } else if let Some(n) = v.as_f64()
+                && n.is_finite()
+                && n >= 0.0
+            {
                 settings.cache_size = n;
             }
         }
@@ -772,6 +775,7 @@ async fn probe_hwaccel_uncached() -> Vec<String> {
 
 async fn verify_h264_encoder(encoder: &str) -> bool {
     let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.kill_on_drop(true);
     cmd.args([
         "-hide_banner",
         "-loglevel",

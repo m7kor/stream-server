@@ -588,7 +588,11 @@ async fn stream_file(
         .seek(tokio::io::SeekFrom::Start(start))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let len = end - start + 1;
+    let len = if file_size == 0 {
+        0
+    } else {
+        end.saturating_sub(start).saturating_add(1)
+    };
 
     // Limit reader
     let limited_reader = reader.take(len);
@@ -615,10 +619,15 @@ async fn stream_file(
         builder = builder.status(StatusCode::OK);
     }
 
-    Ok(builder.body(body).unwrap())
+    builder
+        .body(body)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 fn parse_range(header: &str, size: u64) -> Option<(u64, u64)> {
+    if size == 0 {
+        return None;
+    }
     let prefix = "bytes=";
     if !header.starts_with(prefix) {
         return None;

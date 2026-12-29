@@ -1050,6 +1050,16 @@ fn is_sensitive_control_path(path: &str) -> bool {
     path == "/settings"
         || path == "/removeAll"
         || path == "/create"
+        || path == "/get-https"
+        || path == "/update"
+        || path.starts_with("/update/")
+        || path == "/hlsv2"
+        || path.starts_with("/hlsv2/")
+        || path == "/probe"
+        || path.starts_with("/probe/")
+        || path.starts_with("/tracks/")
+        || path == "/yt"
+        || path.starts_with("/yt/")
         || path == "/subtitles.vtt"
         || path.starts_with("/subtitles.")
         || path.starts_with("/diagnostics")

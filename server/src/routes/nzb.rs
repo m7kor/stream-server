@@ -1,4 +1,5 @@
 use crate::archives::nzb::session::{NzbConfig, NzbServerConfig, NzbSession};
+use crate::net_security::{self, DEFAULT_MAX_REDIRECTS, DEFAULT_REQUEST_TIMEOUT};
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -197,26 +198,36 @@ async fn create_session_internal(
         }
     };
 
-    // 2. Fetch NZB content
-    let nzb_content = match reqwest::get(&config.nzb_url).await {
-        Ok(resp) => match resp.text().await {
-            Ok(text) => text,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to read NZB content: {}", e),
-                )
-                    .into_response();
-            }
-        },
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Failed to fetch NZB URL: {}", e),
-            )
-                .into_response();
-        }
+    // 2. Fetch NZB content with SSRF protection and size cap.
+    const MAX_NZB_BYTES: usize = 25 * 1024 * 1024;
+    let parsed_nzb_url = match url::Url::parse(&config.nzb_url) {
+        Ok(url) => url,
+        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid NZB URL").into_response(),
     };
+    let (resp, _) = match net_security::safe_fetch_with_redirects(
+        reqwest::Method::GET,
+        parsed_nzb_url,
+        reqwest::header::HeaderMap::new(),
+        DEFAULT_REQUEST_TIMEOUT,
+        DEFAULT_MAX_REDIRECTS,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => return (err.status, err.message).into_response(),
+    };
+    if !resp.status().is_success() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            format!("NZB upstream returned {}", resp.status()),
+        )
+            .into_response();
+    }
+    let bytes = match net_security::read_body_limited(resp, MAX_NZB_BYTES).await {
+        Ok(b) => b,
+        Err(err) => return (err.status, err.message).into_response(),
+    };
+    let nzb_content = String::from_utf8_lossy(&bytes).into_owned();
 
     // 3. Create Session
     let session = match NzbSession::new(key.clone(), config, nzb_content).await {
@@ -258,7 +269,7 @@ async fn stream_nzb_file(
         match session.stream_file(&file) {
             Ok(stream) => {
                 let reader_stream = tokio_util::io::ReaderStream::new(stream);
-                return Ok(Response::builder()
+                return Response::builder()
                     .header(
                         "transferMode.dlna.org",
                         crate::routes::compat::DLNA_TRANSFER_MODE,
@@ -268,7 +279,7 @@ async fn stream_nzb_file(
                         crate::routes::compat::DLNA_CONTENT_FEATURES,
                     )
                     .body(axum::body::Body::from_stream(reader_stream))
-                    .unwrap());
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
             }
             Err(e) => {
                 tracing::error!(

@@ -1,7 +1,8 @@
+use crate::net_security;
 use crate::state::AppState;
 use axum::{
     Json, Router,
-    extract::{Path, Query},
+    extract::{Path, Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
@@ -59,12 +60,21 @@ pub async fn get_device(Path(dev_id): Path<String>) -> impl IntoResponse {
         .into_response()
 }
 
-pub async fn transcode(Query(params): Query<TranscodeParams>) -> Response {
-    let video_url = params.video;
+pub async fn transcode(
+    State(state): State<AppState>,
+    Query(params): Query<TranscodeParams>,
+) -> Response {
+    let video_url =
+        match net_security::validate_media_input_url(&params.video, &state.base_url).await {
+            Ok(url) => url.to_string(),
+            Err(err) => return (err.status, err.message).into_response(),
+        };
     let offset = params.time.unwrap_or(0.0);
     let is_fmp4 = params.fmp4.is_some();
 
     let mut args = vec![
+        "-protocol_whitelist".to_string(),
+        "http,https,tcp,tls,crypto".to_string(),
         "-copyts".to_string(),
         "-ss".to_string(),
         offset.to_string(),
@@ -103,7 +113,10 @@ pub async fn transcode(Query(params): Query<TranscodeParams>) -> Response {
     args.push("pipe:1".to_string());
 
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.kill_on_drop(true)
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -116,7 +129,13 @@ pub async fn transcode(Query(params): Query<TranscodeParams>) -> Response {
         }
     };
 
-    let stdout = child.stdout.take().expect("Failed to open stdout");
+    let Some(stdout) = child.stdout.take() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to open ffmpeg stdout",
+        )
+            .into_response();
+    };
     let stream = ReaderStream::new(stdout);
 
     let content_type = if is_fmp4 {
@@ -134,7 +153,7 @@ pub async fn transcode(Query(params): Query<TranscodeParams>) -> Response {
             "DLNA.ORG_OP=01;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01300000000000000000000000000000",
         )
         .body(axum::body::Body::from_stream(stream))
-        .unwrap()
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 pub async fn player_control(

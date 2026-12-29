@@ -1,0 +1,422 @@
+use axum::http::StatusCode;
+use futures_util::StreamExt;
+use reqwest::{Client, Method, Response, header::HeaderMap, redirect::Policy};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
+use url::Url;
+
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_MAX_REDIRECTS: usize = 5;
+
+#[derive(Debug)]
+pub struct NetSecurityError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl NetSecurityError {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, message)
+    }
+
+    pub fn bad_gateway(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_GATEWAY, message)
+    }
+
+    pub fn payload_too_large(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, message)
+    }
+}
+
+impl std::fmt::Display for NetSecurityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NetSecurityError {}
+
+/// Returns `true` if `ip` belongs to a loopback, private, link-local, CGNAT,
+/// documentation, benchmark, reserved, unspecified, multicast, or broadcast range.
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                // RFC 6598 Shared Address Space (CGNAT): 100.64.0.0/10
+                || (a == 100 && (64..=127).contains(&b))
+                // RFC 2544 Benchmarking: 198.18.0.0/15
+                || (a == 198 && (b == 18 || b == 19))
+                // RFC 1112 Reserved for future use: 240.0.0.0/4
+                || a >= 240
+                // RFC 1122 "This network": 0.0.0.0/8
+                || a == 0
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique Local Address (fc00::/7)
+                || (segs[0] & 0xfe00) == 0xfc00
+                // Link-Local Unicast (fe80::/10)
+                || (segs[0] & 0xffc0) == 0xfe80
+                // Documentation prefix (2001:db8::/32)
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        }
+    }
+}
+
+pub fn is_allowed_http_scheme(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+}
+
+pub fn is_allowed_ftp_scheme(url: &Url) -> bool {
+    matches!(url.scheme(), "ftp" | "ftps")
+}
+
+fn is_disallowed_hostname(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost" || lower.ends_with(".localhost")
+}
+
+/// Validates that `url` uses an allowed scheme (`http`/`https`) and resolves
+/// exclusively to public, routable IP addresses.
+pub async fn resolve_public_addrs(url: &Url) -> Result<Vec<SocketAddr>, NetSecurityError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| NetSecurityError::bad_request("URL is missing a host"))?;
+    if is_disallowed_hostname(host) {
+        return Err(NetSecurityError::forbidden("Target host is not allowed"));
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    let bare = host.trim_matches(['[', ']']);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if is_blocked_ip(ip) {
+            return Err(NetSecurityError::forbidden("Target IP is not allowed"));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| NetSecurityError::bad_gateway("Could not resolve target host"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(NetSecurityError::bad_gateway(
+            "Target host resolved to no addresses",
+        ));
+    }
+    if addrs.iter().any(|addr| is_blocked_ip(addr.ip())) {
+        return Err(NetSecurityError::forbidden(
+            "Target host resolves to a disallowed IP",
+        ));
+    }
+    Ok(addrs)
+}
+
+/// Builds a reqwest client pinned to the already-validated socket addresses for
+/// `url`'s host, with redirects disabled so callers can validate every hop.
+pub fn build_pinned_client(
+    url: &Url,
+    addrs: &[SocketAddr],
+    timeout: Duration,
+) -> Result<Client, NetSecurityError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| NetSecurityError::bad_request("URL is missing a host"))?;
+    let mut builder = Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .timeout(timeout);
+    if host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
+    builder
+        .build()
+        .map_err(|e| NetSecurityError::bad_gateway(format!("Failed to build HTTP client: {e}")))
+}
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Fetches an HTTP/HTTPS URL while preventing SSRF, DNS rebinding, and unsafe
+/// redirects. Each redirect hop is re-validated and pinned before connecting.
+pub async fn safe_fetch_with_redirects(
+    initial_method: Method,
+    initial_url: Url,
+    initial_headers: HeaderMap,
+    timeout: Duration,
+    max_redirects: usize,
+) -> Result<(Response, Url), NetSecurityError> {
+    let mut current_url = initial_url;
+    let mut current_method = initial_method;
+    let mut current_headers = initial_headers;
+
+    for hop in 0..=max_redirects {
+        if !is_allowed_http_scheme(&current_url) {
+            return Err(NetSecurityError::bad_request("Unsupported URL scheme"));
+        }
+        let addrs = resolve_public_addrs(&current_url).await?;
+        let client = build_pinned_client(&current_url, &addrs, timeout)?;
+        let mut req = client.request(current_method.clone(), current_url.clone());
+        for (name, value) in &current_headers {
+            req = req.header(name, value);
+        }
+
+        let response = req
+            .send()
+            .await
+            .map_err(|e| NetSecurityError::bad_gateway(format!("Upstream fetch failed: {e}")))?;
+
+        let status = response.status();
+        if status.is_redirection() {
+            if hop == max_redirects {
+                return Err(NetSecurityError::bad_gateway("Too many redirects"));
+            }
+            let Some(location) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok((response, current_url));
+            };
+            let next_url = current_url
+                .join(location)
+                .map_err(|_| NetSecurityError::bad_gateway("Invalid redirect URL"))?;
+            if !same_origin(&current_url, &next_url) {
+                current_headers.remove(reqwest::header::AUTHORIZATION);
+                current_headers.remove(reqwest::header::COOKIE);
+            }
+            if matches!(status, StatusCode::SEE_OTHER)
+                || (matches!(status, StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND)
+                    && current_method == Method::POST)
+            {
+                current_method = Method::GET;
+            }
+            current_url = next_url;
+            continue;
+        }
+
+        return Ok((response, current_url));
+    }
+
+    Err(NetSecurityError::bad_gateway("Too many redirects"))
+}
+
+/// Streams a response body into memory with a strict byte ceiling.
+pub async fn read_body_limited(
+    response: Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, NetSecurityError> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(NetSecurityError::payload_too_large(
+            "Upstream response exceeds maximum allowed size",
+        ));
+    }
+
+    let mut out = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|e| NetSecurityError::bad_gateway(format!("Failed to read response: {e}")))?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(NetSecurityError::payload_too_large(
+                "Upstream response exceeds maximum allowed size",
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Validates an FTP/FTPS URL before passing it to curl (with `--proto` and `--`).
+pub async fn validate_ftp_target(raw: &str) -> Result<Url, NetSecurityError> {
+    if raw.starts_with('-') {
+        return Err(NetSecurityError::bad_request("Invalid FTP URL"));
+    }
+    let url = Url::parse(raw).map_err(|_| NetSecurityError::bad_request("Invalid FTP URL"))?;
+    if !is_allowed_ftp_scheme(&url) {
+        return Err(NetSecurityError::bad_request("Unsupported FTP URL scheme"));
+    }
+    let _addrs = resolve_public_addrs(&url).await?;
+    Ok(url)
+}
+
+/// Validates a media URL passed to ffmpeg for casting/transcoding.
+/// Allows only `http`/`https` pointing to either public hosts or this server's
+/// own loopback `base_url` origin (so local torrent playback still works).
+pub async fn validate_media_input_url(
+    raw: &str,
+    server_base_url: &str,
+) -> Result<Url, NetSecurityError> {
+    if raw.starts_with('-') {
+        return Err(NetSecurityError::bad_request("Invalid media URL"));
+    }
+    let url = Url::parse(raw).map_err(|_| NetSecurityError::bad_request("Invalid media URL"))?;
+    if !is_allowed_http_scheme(&url) {
+        return Err(NetSecurityError::bad_request(
+            "Only http and https media URLs are allowed",
+        ));
+    }
+    if let Ok(base) = Url::parse(server_base_url)
+        && same_origin(&url, &base)
+    {
+        return Ok(url);
+    }
+    let _addrs = resolve_public_addrs(&url).await?;
+    Ok(url)
+}
+
+/// Parses a `SHA256SUMS` text manifest for an exact filename match.
+pub fn parse_sha256sums(contents: &str, filename: &str) -> Option<String> {
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(digest), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let normalized_name = name.trim_start_matches('*');
+        if normalized_name == filename
+            && digest.len() == 64
+            && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(digest.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Constant-time SHA-256 verification helper for downloaded executables/archives.
+pub fn verify_bytes_sha256(bytes: &[u8], expected_hex: &str) -> bool {
+    use sha2::Digest;
+    let expected = expected_hex.trim();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let actual_hex = hex::encode(sha2::Sha256::digest(bytes));
+    actual_hex
+        .as_bytes()
+        .iter()
+        .zip(expected.to_ascii_lowercase().as_bytes().iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_all_non_public_ip_ranges() {
+        for blocked in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "10.0.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "::ffff:127.0.0.1",
+            "::ffff:100.64.0.1",
+            "fc00::1",
+            "fe80::1",
+            "2001:db8::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(is_blocked_ip(ip), "expected {blocked} to be blocked");
+        }
+
+        for allowed in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "93.184.216.34",
+            "2606:2800:220:1:248:1893:25c8:1946",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!is_blocked_ip(ip), "expected {allowed} to be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_file_gopher_and_option_like_urls() {
+        assert!(validate_ftp_target("file:///etc/passwd").await.is_err());
+        assert!(validate_ftp_target("gopher://127.0.0.1:80/").await.is_err());
+        assert!(validate_ftp_target("-o/tmp/pwn").await.is_err());
+        assert!(validate_ftp_target("ftp://127.0.0.1/file").await.is_err());
+        assert!(validate_ftp_target("ftp://100.64.0.1/file").await.is_err());
+
+        assert!(
+            validate_media_input_url("file:///etc/passwd", "http://127.0.0.1:11470")
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_media_input_url("concat:file:///etc/passwd", "http://127.0.0.1:11470")
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_media_input_url("http://169.254.169.254/latest", "http://127.0.0.1:11470")
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_media_input_url("http://127.0.0.1:11470/abc/0", "http://127.0.0.1:11470")
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn parses_and_verifies_sha256sums() {
+        use sha2::Digest;
+        let data = b"verified-binary";
+        let digest = hex::encode(sha2::Sha256::digest(data));
+        let manifest = format!("{digest}  yt-dlp_linux\n");
+        assert_eq!(
+            parse_sha256sums(&manifest, "yt-dlp_linux").as_deref(),
+            Some(digest.as_str())
+        );
+        assert!(verify_bytes_sha256(data, &digest));
+        assert!(!verify_bytes_sha256(b"tampered", &digest));
+    }
+}

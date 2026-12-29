@@ -118,13 +118,6 @@ fn install_dir_candidates() -> Vec<PathBuf> {
         );
     }
 
-    dirs.push(
-        std::env::temp_dir()
-            .join("stremio-server")
-            .join("tools")
-            .join("ffmpeg"),
-    );
-
     dedupe_paths(dirs)
 }
 
@@ -204,7 +197,12 @@ async fn download_and_install(install_dir: &Path) -> Result<()> {
     let pointer_response = reqwest::get(POINTER_URL).await?.error_for_status()?;
     let pointer_text = pointer_response.text().await?;
     let zip_filename = pointer_text.trim();
-    if zip_filename.is_empty() || !zip_filename.ends_with(".zip") {
+    if zip_filename.is_empty()
+        || !zip_filename.ends_with(".zip")
+        || zip_filename.contains('/')
+        || zip_filename.contains('\\')
+        || zip_filename.contains("..")
+    {
         return Err(anyhow::anyhow!(
             "Invalid zip filename in pointer file: '{}'",
             zip_filename
@@ -212,12 +210,36 @@ async fn download_and_install(install_dir: &Path) -> Result<()> {
     }
 
     let zip_url = format!("{}{}", JELLYFIN_FFMPEG_DIR_URL, zip_filename);
+    let sha_url = format!("{}.sha256sum", zip_url);
     let zip_path = temp_dir.path().join("ffmpeg.zip");
 
     info!("Downloading Jellyfin FFmpeg from {}...", zip_url);
+    let sha_body = reqwest::get(&sha_url)
+        .await
+        .with_context(|| format!("Failed to fetch FFmpeg checksum from {sha_url}"))?
+        .error_for_status()
+        .context("FFmpeg checksum file unavailable; refusing unverified binary download")?
+        .text()
+        .await
+        .context("Failed to read FFmpeg checksum file")?;
+    let expected_sha256 = sha_body
+        .split_whitespace()
+        .next()
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| anyhow::anyhow!("Invalid SHA-256 checksum manifest for {zip_filename}"))?
+        .to_ascii_lowercase();
+
     download_file(&zip_url, &zip_path)
         .await
         .context("Failed to download zip")?;
+
+    let zip_bytes = std::fs::read(&zip_path)?;
+    if !crate::net_security::verify_bytes_sha256(&zip_bytes, &expected_sha256) {
+        let _ = std::fs::remove_file(&zip_path);
+        return Err(anyhow::anyhow!(
+            "SHA-256 verification failed for {zip_filename}; aborting FFmpeg install"
+        ));
+    }
 
     info!("Extracting...");
     extract_ffmpeg(&zip_path, install_dir)?;

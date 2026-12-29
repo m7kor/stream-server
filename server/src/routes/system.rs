@@ -429,10 +429,17 @@ impl Default for ServerSettings {
 /// Response format: { "baseUrl": "http://...", "values": { ...settings } }
 pub async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
     let settings = state.settings.read().await;
+    let password_set = !settings.bt_proxy_password.is_empty();
+    let mut redacted = settings.clone();
+    redacted.bt_proxy_password.clear();
+    let mut values = serde_json::to_value(redacted).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = values.as_object_mut() {
+        obj.insert("btProxyPasswordSet".to_string(), json!(password_set));
+    }
     Json(json!({
         "baseUrl": state.base_url.clone(),
         "options": [],
-        "values": settings.clone()
+        "values": values
     }))
 }
 
@@ -550,13 +557,19 @@ pub async fn update_settings(state: &AppState, payload: &Value) -> anyhow::Resul
             false,
             true,
         );
-        update_string_setting(
-            obj,
-            "btProxyPassword",
-            &mut settings.bt_proxy_password,
-            false,
-            true,
-        );
+        if obj.get("clearBtProxyPassword").and_then(Value::as_bool) == Some(true) {
+            settings.bt_proxy_password.clear();
+        } else {
+            // Preserve the existing password when clients echo back the
+            // redacted empty string from GET /settings.
+            update_string_setting(
+                obj,
+                "btProxyPassword",
+                &mut settings.bt_proxy_password,
+                false,
+                false,
+            );
+        }
         update_bool_setting(obj, "btProxyHostnames", &mut settings.bt_proxy_hostnames);
         update_bool_setting(
             obj,

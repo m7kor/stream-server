@@ -1,3 +1,4 @@
+use crate::net_security::{self, DEFAULT_MAX_REDIRECTS, DEFAULT_REQUEST_TIMEOUT};
 use crate::state::AppState;
 use axum::{
     Json,
@@ -207,43 +208,44 @@ pub async fn proxy_subtitles_ext(
 }
 
 async fn proxy_subtitles_response(ext: &str, query: ProxySubtitlesQuery) -> Response {
+    const MAX_SUBTITLE_BYTES: usize = 10 * 1024 * 1024;
     let from_url = match query.from {
         Some(url) => url,
         None => {
-            return Response::builder()
-                .status(400)
-                .body(axum::body::Body::from("Missing 'from' parameter"))
-                .unwrap();
+            return (StatusCode::BAD_REQUEST, "Missing 'from' parameter").into_response();
         }
+    };
+    let parsed_url = match url::Url::parse(&from_url) {
+        Ok(url) => url,
+        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid subtitle URL").into_response(),
     };
 
-    // Fetch the subtitle from the external URL
-    let client = reqwest::Client::new();
-    let resp = match client.get(&from_url).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            return Response::builder()
-                .status(502)
-                .body(axum::body::Body::from(format!(
-                    "Failed to fetch subtitles: {}",
-                    e
-                )))
-                .unwrap();
-        }
+    let (resp, _) = match net_security::safe_fetch_with_redirects(
+        reqwest::Method::GET,
+        parsed_url,
+        reqwest::header::HeaderMap::new(),
+        DEFAULT_REQUEST_TIMEOUT,
+        DEFAULT_MAX_REDIRECTS,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => return (err.status, err.message).into_response(),
     };
 
-    let content = match resp.text().await {
-        Ok(c) => c,
-        Err(e) => {
-            return Response::builder()
-                .status(502)
-                .body(axum::body::Body::from(format!(
-                    "Failed to read subtitles: {}",
-                    e
-                )))
-                .unwrap();
-        }
+    if !resp.status().is_success() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            format!("Subtitle upstream returned {}", resp.status()),
+        )
+            .into_response();
+    }
+
+    let bytes = match net_security::read_body_limited(resp, MAX_SUBTITLE_BYTES).await {
+        Ok(b) => b,
+        Err(err) => return (err.status, err.message).into_response(),
     };
+    let content = String::from_utf8_lossy(&bytes).into_owned();
 
     let offset = query.offset.unwrap_or(0);
     let ext = ext.trim_start_matches('.').to_ascii_lowercase();
@@ -253,17 +255,15 @@ async fn proxy_subtitles_response(ext: &str, query: ProxySubtitlesQuery) -> Resp
             let shifted = apply_subtitle_offset(&vtt_content, offset);
             Response::builder()
                 .header("content-type", "text/vtt")
-                .header("access-control-allow-origin", "*")
                 .body(axum::body::Body::from(shifted))
-                .unwrap()
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         "srt" => {
             let shifted = apply_subtitle_offset(&content, offset);
             Response::builder()
                 .header("content-type", "application/x-subrip")
-                .header("access-control-allow-origin", "*")
                 .body(axum::body::Body::from(shifted))
-                .unwrap()
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         _ => (
             StatusCode::UNSUPPORTED_MEDIA_TYPE,

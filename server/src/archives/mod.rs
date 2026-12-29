@@ -27,6 +27,9 @@ pub struct ArchiveSession {
     pub path: std::path::PathBuf,
     pub selected_file: Option<String>,
     pub created: std::time::Instant,
+    /// Keeps a downloaded temp archive alive for the lifetime of this session
+    /// and automatically removes it from disk when evicted or dropped.
+    pub _temp_file: Option<std::sync::Arc<tempfile::NamedTempFile>>,
 }
 
 /// Configuration for archive caching behavior

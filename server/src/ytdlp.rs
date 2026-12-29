@@ -129,7 +129,6 @@ fn managed_path(config_dir: &Path) -> Result<PathBuf> {
     if let Some(cache_dir) = dirs::cache_dir() {
         candidates.push(cache_dir.join("stremio-server").join("tools"));
     }
-    candidates.push(std::env::temp_dir().join("stremio-server").join("tools"));
 
     // An existing copy wins over directory ordering, so a tool downloaded into
     // a fallback directory is not orphaned once the preferred one appears.
@@ -176,14 +175,32 @@ fn asset_name() -> Result<&'static str> {
 async fn download(target: &Path) -> Result<()> {
     let asset = asset_name()?;
     let url = format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}");
+    let sums_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
 
     info!(%url, "downloading yt-dlp");
+    let sums_body = reqwest::get(sums_url)
+        .await
+        .with_context(|| format!("could not fetch checksums from {sums_url}"))?
+        .error_for_status()
+        .with_context(|| format!("unexpected checksum response from {sums_url}"))?
+        .text()
+        .await
+        .context("could not read yt-dlp SHA2-256SUMS")?;
+    let expected_sha256 = crate::net_security::parse_sha256sums(&sums_body, asset)
+        .ok_or_else(|| anyhow!("missing SHA-256 entry for {asset} in SHA2-256SUMS"))?;
+
     let response = reqwest::get(&url)
         .await
         .with_context(|| format!("could not reach {url}"))?
         .error_for_status()
         .with_context(|| format!("unexpected response from {url}"))?;
     let bytes = response.bytes().await.context("could not read yt-dlp")?;
+
+    if !crate::net_security::verify_bytes_sha256(&bytes, &expected_sha256) {
+        return Err(anyhow!(
+            "SHA-256 verification failed for yt-dlp asset {asset}; refusing to install"
+        ));
+    }
 
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;

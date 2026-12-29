@@ -18,6 +18,7 @@ use std::{
     time::Duration,
 };
 use tower_http::{
+    catch_panic::CatchPanicLayer,
     cors::{AllowOrigin, CorsLayer},
     trace::TraceLayer,
 };
@@ -58,6 +59,7 @@ mod cache_cleaner;
 mod diagnostics;
 mod ffmpeg_setup;
 mod local_addon;
+mod net_security;
 mod routes;
 mod ssdp;
 mod state;
@@ -88,6 +90,12 @@ pub struct ServerConfig {
     pub enable_background_update_checker: bool,
     pub enable_local_addon_scan: bool,
     pub graceful_shutdown_timeout: Duration,
+    /// Optional shared secret required for sensitive/control endpoints (or all
+    /// endpoints when `allow_lan` is enabled). Falls back to
+    /// `STREMIO_SERVER_AUTH_TOKEN` when unset.
+    pub auth_token: Option<String>,
+    /// Explicitly allow non-loopback peers (requires a non-empty auth token).
+    pub allow_lan: bool,
 }
 
 impl Default for ServerConfig {
@@ -118,13 +126,26 @@ impl ServerConfig {
             enable_background_update_checker: false,
             enable_local_addon_scan: false,
             graceful_shutdown_timeout: Duration::from_secs(3),
+            auth_token: None,
+            allow_lan: false,
         }
     }
 
     pub fn binary_default() -> Self {
+        let auth_token = std::env::var("STREMIO_SERVER_AUTH_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty());
+        let allow_lan = std::env::var("STREMIO_SERVER_ALLOW_LAN")
+            .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+            && auth_token.is_some();
+        let bind_ip = if allow_lan {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
         Self {
-            http_addr: SocketAddr::from(([0, 0, 0, 0], DEFAULT_HTTP_PORT)),
-            https_addr: Some(SocketAddr::from(([0, 0, 0, 0], DEFAULT_HTTPS_PORT))),
+            http_addr: SocketAddr::from((bind_ip, DEFAULT_HTTP_PORT)),
+            https_addr: Some(SocketAddr::from((bind_ip, DEFAULT_HTTPS_PORT))),
             public_base_url: Some(format!("http://127.0.0.1:{DEFAULT_HTTP_PORT}")),
             config_dir: None,
             cache_dir: None,
@@ -142,6 +163,8 @@ impl ServerConfig {
             enable_background_update_checker: true,
             enable_local_addon_scan: true,
             graceful_shutdown_timeout: Duration::from_secs(3),
+            auth_token,
+            allow_lan,
         }
     }
 }
@@ -595,7 +618,8 @@ async fn run_inner(
         tui::start_tui(Arc::new(state.clone()), rx, shutdown_tx);
     }
 
-    let app = build_router(state);
+    let security = SecurityConfig::from_server_config(&cfg);
+    let app = build_router_with_security(state, security);
 
     tracing::info!("listening on {}", bound_http_addr);
     if cfg.print_startup {
@@ -740,6 +764,48 @@ fn connectable_addr(addr: SocketAddr) -> SocketAddr {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_security(state, SecurityConfig::from_env())
+}
+
+#[derive(Clone, Debug)]
+pub struct SecurityConfig {
+    pub auth_token: Option<String>,
+    pub allow_lan: bool,
+}
+
+impl SecurityConfig {
+    pub fn from_env() -> Self {
+        let auth_token = std::env::var("STREMIO_SERVER_AUTH_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty());
+        let allow_lan = std::env::var("STREMIO_SERVER_ALLOW_LAN")
+            .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+            && auth_token.is_some();
+        Self {
+            auth_token,
+            allow_lan,
+        }
+    }
+
+    pub fn from_server_config(cfg: &ServerConfig) -> Self {
+        let auth_token = cfg
+            .auth_token
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                std::env::var("STREMIO_SERVER_AUTH_TOKEN")
+                    .ok()
+                    .filter(|t| !t.trim().is_empty())
+            });
+        let allow_lan = cfg.allow_lan && auth_token.is_some();
+        Self {
+            auth_token,
+            allow_lan,
+        }
+    }
+}
+
+pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> Router {
     fn peer_from_request(req: &axum::extract::Request) -> Option<SocketAddr> {
         req.extensions()
             .get::<axum::extract::ConnectInfo<SocketAddr>>()
@@ -897,7 +963,11 @@ pub fn build_router(state: AppState) -> Router {
                 )
             }),
         )
-        .layer(middleware::from_fn(local_security_guard))
+        .layer(middleware::from_fn_with_state(
+            security,
+            local_security_guard,
+        ))
+        .layer(CatchPanicLayer::new())
         .layer(loopback_cors_layer())
         .with_state(state)
 }
@@ -961,9 +1031,28 @@ fn is_sensitive_control_path(path: &str) -> bool {
     path == "/settings"
         || path == "/removeAll"
         || path == "/create"
+        || path == "/subtitles.vtt"
+        || path.starts_with("/subtitles.")
         || path.starts_with("/diagnostics")
         || path.starts_with("/proxy")
+        || path.starts_with("/ftp")
+        || path.starts_with("/casting/transcode")
+        || path.starts_with("/casting/convert")
+        || path.starts_with("/zip")
+        || path.starts_with("/rar")
+        || path.starts_with("/7zip")
+        || path.starts_with("/tar")
+        || path.starts_with("/tgz")
+        || path.starts_with("/nzb")
+        || path.ends_with("/create")
         || path.ends_with("/remove")
+}
+
+fn is_cross_site_fetch(req: &Request) -> bool {
+    req.headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -995,31 +1084,86 @@ fn request_matches_token(req: &Request, expected: &str) -> bool {
     false
 }
 
-async fn local_security_guard(req: Request, next: Next) -> Response {
-    if let Some(host) = req.headers().get(header::HOST) {
-        let allowed = host.to_str().ok().is_some_and(is_loopback_host);
-        if !allowed {
-            return (StatusCode::FORBIDDEN, "Forbidden host").into_response();
+fn peer_is_loopback(req: &Request) -> Option<bool> {
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip().is_loopback())
+}
+
+async fn local_security_guard(
+    State(security): State<SecurityConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    let is_local_peer = peer_is_loopback(&req);
+
+    // 1. Enforce peer source IP check when ConnectInfo is available so spoofed
+    //    `Host: 127.0.0.1` headers from LAN peers can never bypass the guard.
+    if let Some(false) = is_local_peer
+        && !security.allow_lan
+    {
+        return (StatusCode::FORBIDDEN, "Remote access disabled").into_response();
+    }
+
+    // 2. Enforce Host allowlist (defense against DNS rebinding). In loopback
+    //    mode, reject unknown or malformed hosts.
+    if !security.allow_lan {
+        if let Some(host) = req.headers().get(header::HOST) {
+            if !host.to_str().ok().is_some_and(is_loopback_host) {
+                return (StatusCode::FORBIDDEN, "Forbidden host").into_response();
+            }
+        } else if is_local_peer.is_some() {
+            return (StatusCode::FORBIDDEN, "Missing host header").into_response();
         }
     }
+
+    // 3. Reject cross-origin browser requests and cross-site Fetch metadata
+    //    (blocks `<img src=...>` CSRF triggers against GET endpoints).
     if let Some(origin) = req.headers().get(header::ORIGIN)
         && !is_allowed_origin(origin)
     {
         return (StatusCode::FORBIDDEN, "Forbidden origin").into_response();
     }
-    if is_sensitive_control_path(req.uri().path())
-        && let Ok(expected) = std::env::var("STREMIO_SERVER_AUTH_TOKEN")
-        && !expected.is_empty()
-        && !request_matches_token(&req, &expected)
+    if is_cross_site_fetch(&req) {
+        return (StatusCode::FORBIDDEN, "Cross-site request blocked").into_response();
+    }
+
+    // 4. Token enforcement:
+    //    - In LAN mode, every endpoint except `/heartbeat` requires the token.
+    //    - In loopback mode, all sensitive/mutating/proxy/fetch routes require
+    //      the token whenever one is configured.
+    let requires_token = if security.allow_lan && is_local_peer != Some(true) {
+        path != "/heartbeat"
+    } else {
+        is_sensitive_control_path(path)
+    };
+    if requires_token
+        && let Some(expected) = security.auth_token.as_deref()
+        && !request_matches_token(&req, expected)
     {
         return (StatusCode::UNAUTHORIZED, "Missing or invalid server token").into_response();
     }
+
     next.run(req).await
 }
 
 #[cfg(test)]
 mod security_tests {
     use super::*;
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tower::ServiceExt;
+
+    fn test_app(security: SecurityConfig) -> Router {
+        Router::new()
+            .route("/heartbeat", get(|| async { "ok" }))
+            .route("/settings", get(|| async { "secret" }))
+            .route("/ftp/test.mp4", get(|| async { "ftp" }))
+            .layer(middleware::from_fn_with_state(
+                security,
+                local_security_guard,
+            ))
+    }
 
     #[test]
     fn loopback_host_blocks_dns_rebinding() {
@@ -1054,10 +1198,71 @@ mod security_tests {
         assert!(is_sensitive_control_path("/settings"));
         assert!(is_sensitive_control_path("/removeAll"));
         assert!(is_sensitive_control_path("/create"));
+        assert!(is_sensitive_control_path("/abc123/create"));
         assert!(is_sensitive_control_path("/abc123/remove"));
         assert!(is_sensitive_control_path("/proxy/?d=https://example.com"));
+        assert!(is_sensitive_control_path("/ftp/movie.mp4"));
+        assert!(is_sensitive_control_path("/casting/transcode"));
+        assert!(is_sensitive_control_path("/zip/create"));
+        assert!(is_sensitive_control_path("/nzb/create"));
         assert!(is_sensitive_control_path("/diagnostics/logs"));
         assert!(!is_sensitive_control_path("/abc123/0"));
+    }
+
+    #[tokio::test]
+    async fn rejects_remote_peer_even_with_spoofed_loopback_host() {
+        let app = test_app(SecurityConfig {
+            auth_token: None,
+            allow_lan: false,
+        });
+        let mut req = Request::builder()
+            .uri("/settings")
+            .header(header::HOST, "127.0.0.1:11470")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 50], 54321))));
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn rejects_cross_site_fetch_and_enforces_token() {
+        let app = test_app(SecurityConfig {
+            auth_token: Some("secret-token".to_string()),
+            allow_lan: false,
+        });
+        let cross_site = Request::builder()
+            .uri("/heartbeat")
+            .header(header::HOST, "127.0.0.1:11470")
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(cross_site).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let no_token = Request::builder()
+            .uri("/ftp/test.mp4")
+            .header(header::HOST, "127.0.0.1:11470")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(no_token).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let with_token = Request::builder()
+            .uri("/ftp/test.mp4")
+            .header(header::HOST, "127.0.0.1:11470")
+            .header("x-stremio-token", "secret-token")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(with_token).await.unwrap().status(),
+            StatusCode::OK
+        );
     }
 }
 

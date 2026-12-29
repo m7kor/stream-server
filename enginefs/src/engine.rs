@@ -647,9 +647,17 @@ impl<H: TorrentHandle> Engine<H> {
         // Prepare file for streaming first to ensure we have enough data
         self.handle.prepare_file_for_streaming(file_idx).await?;
 
+        if file_path.starts_with('-') || file_path.contains("://") {
+            return Err(anyhow::anyhow!(
+                "Invalid local media path for subtitle extraction"
+            ));
+        }
+
         // Use ffmpeg to extract and convert to VTT
         // ffmpeg -i input.mkv -map 0:s:INDEX -c:s webvtt -f webvtt -
         let mut cmd = tokio::process::Command::new("ffmpeg");
+        cmd.kill_on_drop(true);
+        cmd.args(["-protocol_whitelist", "file,pipe"]);
 
         // Add hardware acceleration flags if available (might speed up decoding even for subs)
         cmd.arg("-y"); // Overwrite output (though we output to stdout)
@@ -685,11 +693,17 @@ impl<H: TorrentHandle> Engine<H> {
 async fn probe_embedded_subtitles(
     path: &str,
 ) -> anyhow::Result<Vec<(usize, Option<String>, Option<String>)>> {
+    if path.starts_with('-') || path.contains("://") {
+        return Err(anyhow::anyhow!("Refusing non-local path for ffprobe"));
+    }
     tracing::info!("[SUBTITLES] Executing ffprobe on: {}", path);
     let output = tokio::process::Command::new("ffprobe")
+        .kill_on_drop(true)
         .args([
             "-v",
             "quiet",
+            "-protocol_whitelist",
+            "file,pipe",
             "-print_format",
             "json",
             "-show_streams",

@@ -1,5 +1,12 @@
 use anyhow::Context;
-use axum::{Router, extract::State, http::StatusCode, response::Redirect, routing::get};
+use axum::{
+    Router,
+    extract::{Request, State},
+    http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Redirect, Response},
+    routing::get,
+};
 use enginefs::EngineFS;
 pub use state::AppState;
 use std::{
@@ -10,7 +17,10 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::{
+    cors::{AllowOrigin, CorsLayer},
+    trace::TraceLayer,
+};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 pub const DEFAULT_HTTP_PORT: u16 = 11470;
@@ -887,8 +897,168 @@ pub fn build_router(state: AppState) -> Router {
                 )
             }),
         )
-        .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn(local_security_guard))
+        .layer(loopback_cors_layer())
         .with_state(state)
+}
+
+fn loopback_cors_layer() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
+            is_allowed_origin(origin)
+        }))
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::HEAD,
+            axum::http::Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::RANGE,
+            header::IF_RANGE,
+            axum::http::HeaderName::from_static("x-stremio-token"),
+        ])
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((addr, tail)) => {
+                if !tail.is_empty() && !tail.starts_with(':') {
+                    return false;
+                }
+                addr
+            }
+            None => return false,
+        }
+    } else {
+        match host.rsplit_once(':') {
+            Some((addr, port)) if port.bytes().all(|b| b.is_ascii_digit()) => addr,
+            Some(_) => return false,
+            None => host,
+        }
+    };
+    bare.eq_ignore_ascii_case("localhost")
+        || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_allowed_origin(origin: &HeaderValue) -> bool {
+    let Ok(raw) = origin.to_str() else {
+        return false;
+    };
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() == "stremio" {
+        return true;
+    }
+    matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(is_loopback_host)
+}
+
+fn is_sensitive_control_path(path: &str) -> bool {
+    path == "/settings"
+        || path == "/removeAll"
+        || path == "/create"
+        || path.starts_with("/diagnostics")
+        || path.starts_with("/proxy")
+        || path.ends_with("/remove")
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+fn request_matches_token(req: &Request, expected: &str) -> bool {
+    if let Some(token) = req
+        .headers()
+        .get("x-stremio-token")
+        .and_then(|v| v.to_str().ok())
+    {
+        return constant_time_eq(token.as_bytes(), expected.as_bytes());
+    }
+    if let Some(auth) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(token) = auth.strip_prefix("Bearer ")
+    {
+        return constant_time_eq(token.as_bytes(), expected.as_bytes());
+    }
+    false
+}
+
+async fn local_security_guard(req: Request, next: Next) -> Response {
+    if let Some(host) = req.headers().get(header::HOST) {
+        let allowed = host.to_str().ok().is_some_and(is_loopback_host);
+        if !allowed {
+            return (StatusCode::FORBIDDEN, "Forbidden host").into_response();
+        }
+    }
+    if let Some(origin) = req.headers().get(header::ORIGIN)
+        && !is_allowed_origin(origin)
+    {
+        return (StatusCode::FORBIDDEN, "Forbidden origin").into_response();
+    }
+    if is_sensitive_control_path(req.uri().path())
+        && let Ok(expected) = std::env::var("STREMIO_SERVER_AUTH_TOKEN")
+        && !expected.is_empty()
+        && !request_matches_token(&req, &expected)
+    {
+        return (StatusCode::UNAUTHORIZED, "Missing or invalid server token").into_response();
+    }
+    next.run(req).await
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn loopback_host_blocks_dns_rebinding() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.0.1:11470"));
+        assert!(is_loopback_host("localhost:11470"));
+        assert!(is_loopback_host("[::1]:11470"));
+        assert!(!is_loopback_host("evil.com"));
+        assert!(!is_loopback_host("127.0.0.1.evil.com"));
+        assert!(!is_loopback_host("localhost.evil.com:11470"));
+    }
+
+    #[test]
+    fn origin_allowlist_blocks_external_websites() {
+        assert!(is_allowed_origin(&HeaderValue::from_static(
+            "http://127.0.0.1:11470"
+        )));
+        assert!(is_allowed_origin(&HeaderValue::from_static(
+            "http://localhost:8080"
+        )));
+        assert!(!is_allowed_origin(&HeaderValue::from_static(
+            "https://evil.example"
+        )));
+        assert!(!is_allowed_origin(&HeaderValue::from_static("null")));
+        assert!(!is_allowed_origin(&HeaderValue::from_static(
+            "https://127.0.0.1.evil.example"
+        )));
+    }
+
+    #[test]
+    fn sensitive_paths_are_classified() {
+        assert!(is_sensitive_control_path("/settings"));
+        assert!(is_sensitive_control_path("/removeAll"));
+        assert!(is_sensitive_control_path("/create"));
+        assert!(is_sensitive_control_path("/abc123/remove"));
+        assert!(is_sensitive_control_path("/proxy/?d=https://example.com"));
+        assert!(is_sensitive_control_path("/diagnostics/logs"));
+        assert!(!is_sensitive_control_path("/abc123/0"));
+    }
 }
 
 async fn root_redirect(State(state): State<AppState>) -> Redirect {

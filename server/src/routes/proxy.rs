@@ -7,7 +7,7 @@ use axum::{
     routing::any,
 };
 use reqwest::{Client, Method};
-use std::collections::HashMap;
+use std::{collections::HashMap, net::IpAddr};
 use url::Url;
 
 pub fn router() -> Router<AppState> {
@@ -94,10 +94,23 @@ pub async fn proxy_handler(
         url.set_query(Some(&q));
     }
 
-    let client = Client::builder()
-        .danger_accept_invalid_certs(true) // Parity with rejectUnauthorized: false
-        .build()
-        .unwrap();
+    if !is_allowed_proxy_scheme(&url) {
+        return (StatusCode::BAD_REQUEST, "Unsupported proxy URL scheme").into_response();
+    }
+    if let Err(reason) = validate_proxy_target(&url).await {
+        return (StatusCode::FORBIDDEN, reason).into_response();
+    }
+
+    let client = match Client::builder().build() {
+        Ok(client) => client,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to build HTTP client: {e}"),
+            )
+                .into_response();
+        }
+    };
 
     let mut req_builder = client.request(method, url.clone());
 
@@ -157,12 +170,6 @@ pub async fn proxy_handler(
         res_builder = res_builder.header(name, value);
     }
 
-    // CORS headers
-    res_builder = res_builder
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS")
-        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*");
-
     let content_type = res_headers
         .get(header::CONTENT_TYPE)
         .and_then(|h| h.to_str().ok())
@@ -177,17 +184,74 @@ pub async fn proxy_handler(
         // then add rewriting if segments fail.
         let body = response.text().await.unwrap_or_default();
         let rewritten = rewrite_playlist(&body, &url);
-        return res_builder
-            .body(axum::body::Body::from(rewritten))
-            .unwrap()
-            .into_response();
+        return match res_builder.body(axum::body::Body::from(rewritten)) {
+            Ok(resp) => resp.into_response(),
+            Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Response error").into_response(),
+        };
     }
 
     let stream = response.bytes_stream();
-    res_builder
-        .body(axum::body::Body::from_stream(stream))
-        .unwrap()
-        .into_response()
+    match res_builder.body(axum::body::Body::from_stream(stream)) {
+        Ok(resp) => resp.into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Response error").into_response(),
+    }
+}
+
+fn is_allowed_proxy_scheme(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+}
+
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(IpAddr::V4(mapped));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+async fn validate_proxy_target(url: &Url) -> Result<(), &'static str> {
+    let host = url.host_str().ok_or("Proxy URL missing host")?;
+    if host.eq_ignore_ascii_case("localhost") {
+        return Err("Proxy target host is not allowed");
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return if is_blocked_ip(ip) {
+            Err("Proxy target IP is not allowed")
+        } else {
+            Ok(())
+        };
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| "Could not resolve proxy target host")?;
+    let mut saw_addr = false;
+    for addr in addrs {
+        saw_addr = true;
+        if is_blocked_ip(addr.ip()) {
+            return Err("Proxy target resolves to a disallowed IP");
+        }
+    }
+    if saw_addr {
+        Ok(())
+    } else {
+        Err("Proxy target resolved to no addresses")
+    }
 }
 
 fn rewrite_playlist(body: &str, base_url: &Url) -> String {
@@ -237,4 +301,41 @@ fn rewrite_playlist(body: &str, base_url: &Url) -> String {
         }
     }
     rewritten
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_ssrf_internal_and_metadata_ips() {
+        assert!(is_blocked_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_blocked_ip("10.0.0.1".parse().unwrap()));
+        assert!(is_blocked_ip("172.16.0.1".parse().unwrap()));
+        assert!(is_blocked_ip("192.168.1.1".parse().unwrap()));
+        assert!(is_blocked_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_blocked_ip("0.0.0.0".parse().unwrap()));
+        assert!(is_blocked_ip("::1".parse().unwrap()));
+        assert!(is_blocked_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_blocked_ip("fc00::1".parse().unwrap()));
+        assert!(is_blocked_ip("fe80::1".parse().unwrap()));
+        assert!(!is_blocked_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_blocked_ip("1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn allows_only_http_and_https_proxy_schemes() {
+        assert!(is_allowed_proxy_scheme(
+            &Url::parse("http://example.com").unwrap()
+        ));
+        assert!(is_allowed_proxy_scheme(
+            &Url::parse("https://example.com").unwrap()
+        ));
+        assert!(!is_allowed_proxy_scheme(
+            &Url::parse("file:///etc/passwd").unwrap()
+        ));
+        assert!(!is_allowed_proxy_scheme(
+            &Url::parse("ftp://example.com").unwrap()
+        ));
+    }
 }

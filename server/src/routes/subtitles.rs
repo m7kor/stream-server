@@ -253,28 +253,40 @@ async fn proxy_subtitles_response(ext: &str, query: ProxySubtitlesQuery) -> Resp
 
     let offset = query.offset.unwrap_or(0);
     let ext = ext.trim_start_matches('.').to_ascii_lowercase();
-    match ext.as_str() {
-        "vtt" => {
-            let vtt_content = enginefs::subtitles::convert_to_vtt(&content);
-            let shifted = apply_subtitle_offset(&vtt_content, offset);
-            Response::builder()
-                .header("content-type", "text/vtt")
-                .body(axum::body::Body::from(shifted))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
-        "srt" => {
-            let shifted = apply_subtitle_offset(&content, offset);
-            Response::builder()
-                .header("content-type", "application/x-subrip")
-                .body(axum::body::Body::from(shifted))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
-        _ => (
+    match subtitle_proxy_response(&ext, &content, offset) {
+        Some(response) => response,
+        None => (
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             format!("Unsupported subtitle extension: {ext}"),
         )
             .into_response(),
     }
+}
+
+fn subtitle_proxy_response(ext: &str, content: &str, offset: i64) -> Option<Response> {
+    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    let (content_type, body) = match ext.as_str() {
+        "vtt" => {
+            let vtt_content = enginefs::subtitles::convert_to_vtt(content);
+            (
+                "text/vtt; charset=utf-8",
+                apply_subtitle_offset(&vtt_content, offset),
+            )
+        }
+        "srt" => (
+            "application/x-subrip; charset=utf-8",
+            apply_subtitle_offset(content, offset),
+        ),
+        "ass" | "ssa" => ("text/x-ssa; charset=utf-8", content.to_owned()),
+        _ => return None,
+    };
+    Some(
+        Response::builder()
+            .header("content-type", content_type)
+            .header("x-content-type-options", "nosniff")
+            .body(axum::body::Body::from(body))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    )
 }
 
 fn apply_subtitle_offset(content: &str, offset_ms: i64) -> String {
@@ -310,4 +322,47 @@ fn apply_subtitle_offset(content: &str, offset_ms: i64) -> String {
             format!("{h:02}:{m:02}:{s:02}{}{ms:03}", &caps[4])
         })
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::subtitle_proxy_response;
+    use axum::http::header;
+
+    #[test]
+    fn subtitle_proxy_supports_vtt_srt_ass_and_ssa() {
+        let vtt = subtitle_proxy_response("vtt", "1\n00:00:01,000 --> 00:00:02,000\nHi\n", 0)
+            .expect("vtt supported");
+        assert_eq!(
+            vtt.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/vtt; charset=utf-8"
+        );
+        assert_eq!(
+            vtt.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+
+        let srt = subtitle_proxy_response("srt", "1\n00:00:01,000 --> 00:00:02,000\nHi\n", 0)
+            .expect("srt supported");
+        assert_eq!(
+            srt.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/x-subrip; charset=utf-8"
+        );
+
+        let ass = subtitle_proxy_response("ass", "[Script Info]\nTitle: test\n", 0)
+            .expect("ass supported");
+        assert_eq!(
+            ass.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/x-ssa; charset=utf-8"
+        );
+
+        let ssa = subtitle_proxy_response(".SSA", "[Script Info]\nTitle: test\n", 0)
+            .expect("ssa supported");
+        assert_eq!(
+            ssa.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/x-ssa; charset=utf-8"
+        );
+
+        assert!(subtitle_proxy_response("exe", "nope", 0).is_none());
+    }
 }

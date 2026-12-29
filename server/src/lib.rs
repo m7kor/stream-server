@@ -1061,8 +1061,6 @@ fn is_sensitive_control_path(path: &str) -> bool {
         || path.starts_with("/tracks/")
         || path == "/yt"
         || path.starts_with("/yt/")
-        || path == "/subtitles.vtt"
-        || path.starts_with("/subtitles.")
         || path.starts_with("/diagnostics")
         || path.starts_with("/proxy")
         || path.starts_with("/ftp")
@@ -1237,6 +1235,9 @@ mod security_tests {
         assert!(is_sensitive_control_path("/nzb/create"));
         assert!(is_sensitive_control_path("/diagnostics/logs"));
         assert!(!is_sensitive_control_path("/abc123/0"));
+        assert!(!is_sensitive_control_path("/subtitles.vtt"));
+        assert!(!is_sensitive_control_path("/subtitles.ass"));
+        assert!(!is_sensitive_control_path("/subtitles.srt"));
     }
 
     #[tokio::test]

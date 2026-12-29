@@ -1248,7 +1248,7 @@ impl LibtorrentPlaybackCoordinator {
             consecutive_waits: 0,
             first_byte_sent: false,
         });
-        let assignments = decision
+        let mut assignments = decision
             .assignments
             .into_iter()
             .filter(|assignment| {
@@ -1267,6 +1267,27 @@ impl LibtorrentPlaybackCoordinator {
                 },
             })
             .collect::<Vec<_>>();
+        // Prefetch container tail metadata (MKV Cues / MP4 moov) in parallel
+        // with the initial head piece so cold playback doesn't stall waiting
+        // sequentially for the head and then the tail on low-peer torrents.
+        if matches!(
+            start.intent,
+            PlaybackIntent::DirectInitial | PlaybackIntent::HlsInitial
+        ) {
+            for tail_piece in
+                initial_tail_metadata_pieces(file.first_piece, file.last_piece, layout.piece_length)
+            {
+                if !handle.have_piece(tail_piece)
+                    && !assignments.iter().any(|item| item.piece == tail_piece)
+                {
+                    assignments.push(LibtorrentPiecePriority {
+                        piece: tail_piece,
+                        priority: 7,
+                        deadline_ms: Some(0),
+                    });
+                }
+            }
+        }
         drop(session);
         self.replace_priority_window_locked(
             info_hash,
@@ -1914,6 +1935,17 @@ fn file_count_bucket(file_count: usize) -> &'static str {
     }
 }
 
+fn initial_tail_metadata_pieces(first_piece: i32, last_piece: i32, piece_length: u64) -> Vec<i32> {
+    if last_piece <= first_piece {
+        return Vec::new();
+    }
+    if piece_length <= 4 * 1024 * 1024 && last_piece - first_piece >= 2 {
+        vec![last_piece, last_piece - 1]
+    } else {
+        vec![last_piece]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2090,6 +2122,24 @@ mod tests {
         status.download_rate = 10;
         status.upload_rate = 1;
         assert!(tracker.observe(status, Instant::now()));
+    }
+
+    #[test]
+    fn initial_tail_metadata_pieces_scales_with_piece_length() {
+        assert_eq!(
+            initial_tail_metadata_pieces(10, 10, 4 * 1024 * 1024),
+            Vec::<i32>::new()
+        );
+        // Large pack pieces (16 MiB) already cover the entire tail in one piece.
+        assert_eq!(
+            initial_tail_metadata_pieces(0, 26, 16 * 1024 * 1024),
+            vec![26]
+        );
+        // Smaller pieces (<= 4 MiB) prefetch the last two pieces for MKV Cues / MP4 moov.
+        assert_eq!(
+            initial_tail_metadata_pieces(100, 150, 4 * 1024 * 1024),
+            vec![150, 149]
+        );
     }
 
     #[tokio::test(start_paused = true)]

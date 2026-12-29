@@ -413,6 +413,7 @@ async fn run_inner(
     };
 
     let settings = AppState::load_settings(&config_dir, &default_settings);
+    net_security::set_private_host_allowlist(&settings.proxy_private_allowlist);
     let settings_arc = Arc::new(tokio::sync::RwLock::new(settings.clone()));
     let settings_path = config_dir.join("settings.json");
     let tracker_storage = Arc::new(state::TrackerStorageBridge::new(

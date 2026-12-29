@@ -2,10 +2,114 @@ use axum::http::StatusCode;
 use futures_util::StreamExt;
 use reqwest::{Client, Method, Response, header::HeaderMap, redirect::Policy};
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::RwLock,
     time::Duration,
 };
 use url::Url;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AllowlistEntry {
+    Ip(IpAddr),
+    Cidr { network: IpAddr, prefix: u8 },
+    Host(String),
+}
+
+static PRIVATE_HOST_ALLOWLIST: RwLock<Vec<AllowlistEntry>> = RwLock::new(Vec::new());
+
+/// Parses a single allowlist entry: exact IP, CIDR prefix (min `/8` IPv4 or
+/// `/16` IPv6 so `0.0.0.0/0` can never disable SSRF protection), or hostname.
+pub fn parse_allowlist_entry(raw: &str) -> Option<AllowlistEntry> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let ip = ip_part
+            .trim()
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .ok()?;
+        let prefix = prefix_part.trim().parse::<u8>().ok()?;
+        let valid = match ip {
+            IpAddr::V4(_) => (8..=32).contains(&prefix),
+            IpAddr::V6(_) => (16..=128).contains(&prefix),
+        };
+        if !valid {
+            return None;
+        }
+        return Some(AllowlistEntry::Cidr {
+            network: ip,
+            prefix,
+        });
+    }
+    let bare = trimmed.trim_matches(['[', ']']);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Some(AllowlistEntry::Ip(ip));
+    }
+    if bare.eq_ignore_ascii_case("localhost") || bare.to_ascii_lowercase().ends_with(".localhost") {
+        return None;
+    }
+    Some(AllowlistEntry::Host(bare.to_ascii_lowercase()))
+}
+
+/// Replaces the runtime allowlist from a comma/whitespace-separated string.
+pub fn set_private_host_allowlist(raw: &str) {
+    let parsed: Vec<AllowlistEntry> = raw
+        .split([',', ';', '\n', '\r'])
+        .filter_map(parse_allowlist_entry)
+        .collect();
+    if let Ok(mut guard) = PRIVATE_HOST_ALLOWLIST.write() {
+        *guard = parsed;
+    }
+}
+
+fn is_never_allowable_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4 == Ipv4Addr::new(169, 254, 169, 254)
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 0
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_never_allowable_ip(IpAddr::V4(mapped));
+            }
+            v6 == Ipv6Addr::UNSPECIFIED || v6.is_multicast()
+        }
+    }
+}
+
+fn cidr_matches(network: IpAddr, prefix: u8, ip: IpAddr) -> bool {
+    match (network, ip) {
+        (IpAddr::V4(net), IpAddr::V4(addr)) => {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            (u32::from(net) & mask) == (u32::from(addr) & mask)
+        }
+        (IpAddr::V6(net), IpAddr::V6(addr)) => {
+            let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+            (u128::from(net) & mask) == (u128::from(addr) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn is_allowlisted(host: &str, ip: IpAddr) -> bool {
+    if is_never_allowable_ip(ip) {
+        return false;
+    }
+    let lower_host = host.trim_end_matches('.').to_ascii_lowercase();
+    let Ok(guard) = PRIVATE_HOST_ALLOWLIST.read() else {
+        return false;
+    };
+    guard.iter().any(|entry| match entry {
+        AllowlistEntry::Ip(allowed) => *allowed == ip,
+        AllowlistEntry::Cidr { network, prefix } => cidr_matches(*network, *prefix, ip),
+        AllowlistEntry::Host(allowed) => *allowed == lower_host,
+    })
+}
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -119,7 +223,8 @@ fn is_disallowed_hostname(host: &str) -> bool {
 }
 
 /// Validates that `url` uses an allowed scheme (`http`/`https`) and resolves
-/// exclusively to public, routable IP addresses.
+/// exclusively to public, routable IP addresses (or user-allowlisted LAN/VPN
+/// addresses configured via `proxyPrivateAllowlist`).
 pub async fn resolve_public_addrs(url: &Url) -> Result<Vec<SocketAddr>, NetSecurityError> {
     let host = url
         .host_str()
@@ -130,7 +235,7 @@ pub async fn resolve_public_addrs(url: &Url) -> Result<Vec<SocketAddr>, NetSecur
     let port = url.port_or_known_default().unwrap_or(80);
     let bare = host.trim_matches(['[', ']']);
     if let Ok(ip) = bare.parse::<IpAddr>() {
-        if is_blocked_ip(ip) {
+        if is_blocked_ip(ip) && !is_allowlisted(bare, ip) {
             return Err(NetSecurityError::forbidden("Target IP is not allowed"));
         }
         return Ok(vec![SocketAddr::new(ip, port)]);
@@ -145,7 +250,10 @@ pub async fn resolve_public_addrs(url: &Url) -> Result<Vec<SocketAddr>, NetSecur
             "Target host resolved to no addresses",
         ));
     }
-    if addrs.iter().any(|addr| is_blocked_ip(addr.ip())) {
+    if addrs
+        .iter()
+        .any(|addr| is_blocked_ip(addr.ip()) && !is_allowlisted(host, addr.ip()))
+    {
         return Err(NetSecurityError::forbidden(
             "Target host resolves to a disallowed IP",
         ));
@@ -461,5 +569,30 @@ mod tests {
         );
         assert!(verify_bytes_sha256(data, &digest));
         assert!(!verify_bytes_sha256(b"tampered", &digest));
+    }
+
+    #[test]
+    fn allowlist_permits_lan_and_tailscale_but_blocks_metadata_and_broad_cidrs() {
+        assert!(parse_allowlist_entry("0.0.0.0/0").is_none());
+        assert!(parse_allowlist_entry("10.0.0.0/4").is_none());
+        assert!(parse_allowlist_entry("localhost").is_none());
+        assert!(parse_allowlist_entry("192.168.1.0/24").is_some());
+        assert!(parse_allowlist_entry("100.64.0.0/10").is_some());
+
+        set_private_host_allowlist("192.168.1.0/24, 100.64.0.5, 169.254.169.254");
+        assert!(is_allowlisted(
+            "192.168.1.42",
+            "192.168.1.42".parse().unwrap()
+        ));
+        assert!(!is_allowlisted(
+            "192.168.2.42",
+            "192.168.2.42".parse().unwrap()
+        ));
+        assert!(is_allowlisted("100.64.0.5", "100.64.0.5".parse().unwrap()));
+        assert!(!is_allowlisted(
+            "169.254.169.254",
+            "169.254.169.254".parse().unwrap()
+        ));
+        set_private_host_allowlist("");
     }
 }

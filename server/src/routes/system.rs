@@ -170,6 +170,11 @@ pub struct ServerSettings {
     pub bt_validate_https_trackers: bool,
     #[serde(rename = "btSsrfMitigation", default = "default_bt_ssrf_mitigation")]
     pub bt_ssrf_mitigation: bool,
+    /// Optional comma-separated LAN/VPN hosts, IPs, or CIDRs permitted by the
+    /// proxy/fetch SSRF guard (e.g. `192.168.1.0/24, 100.64.0.5, nas.local`).
+    /// Cloud metadata `169.254.169.254` and unspecified addresses stay blocked.
+    #[serde(rename = "proxyPrivateAllowlist", default)]
+    pub proxy_private_allowlist: String,
     #[serde(rename = "remoteHttps")]
     pub remote_https: Option<String>,
     #[serde(rename = "transcodeProfile")]
@@ -412,6 +417,7 @@ impl Default for ServerSettings {
             bt_proxy_send_host_in_connect: default_bt_proxy_send_host_in_connect(),
             bt_validate_https_trackers: default_bt_validate_https_trackers(),
             bt_ssrf_mitigation: default_bt_ssrf_mitigation(),
+            proxy_private_allowlist: String::new(),
             remote_https: None,
             transcode_profile: None,
             auto_update_enabled: default_auto_update_enabled(),
@@ -595,6 +601,11 @@ pub async fn update_settings(state: &AppState, payload: &Value) -> anyhow::Resul
             &mut settings.bt_validate_https_trackers,
         );
         update_bool_setting(obj, "btSsrfMitigation", &mut settings.bt_ssrf_mitigation);
+        if let Some(v) = obj.get("proxyPrivateAllowlist").and_then(Value::as_str) {
+            let trimmed = v.trim().to_string();
+            crate::net_security::set_private_host_allowlist(&trimmed);
+            settings.proxy_private_allowlist = trimmed;
+        }
         if let Some(v) = obj.get("remoteHttps") {
             if v.is_null() {
                 settings.remote_https = None;

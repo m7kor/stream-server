@@ -28,7 +28,12 @@ mod app {
         #[cfg(not(windows))]
         let attached_console = true;
 
-        let lock_path = std::env::temp_dir().join("stream-server.lock");
+        let lock_dir = dirs::data_local_dir()
+            .or_else(dirs::config_dir)
+            .map(|dir| dir.join("stream-server"))
+            .unwrap_or_else(std::env::temp_dir);
+        let _ = std::fs::create_dir_all(&lock_dir);
+        let lock_path = lock_dir.join("stream-server.lock");
         let mut lockfile = LockFile::open(&lock_path)?;
 
         if !lockfile.try_lock()? {

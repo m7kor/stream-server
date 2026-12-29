@@ -117,7 +117,10 @@ pub async fn create_magnet(
         .map(|s| s.as_str())
         .unwrap_or(&info_hash);
 
-    // Create magnet URL from info hash
+    // Create magnet URL from validated info hash (prevents magnet parameter injection).
+    if !crate::net_security::is_valid_info_hash(ih) {
+        return Json(json!({ "error": "Invalid torrent info hash" }));
+    }
     let magnet = format!("magnet:?xt=urn:btih:{}", ih);
     let source = enginefs::backend::TorrentSource::Url(magnet);
 
@@ -142,6 +145,9 @@ pub async fn create_magnet_get(
     State(state): State<AppState>,
     axum::extract::Path(info_hash): axum::extract::Path<String>,
 ) -> impl IntoResponse {
+    if !crate::net_security::is_valid_info_hash(&info_hash) {
+        return Json(json!({ "error": "Invalid torrent info hash" }));
+    }
     let magnet = format!("magnet:?xt=urn:btih:{}", info_hash);
     let source = enginefs::backend::TorrentSource::Url(magnet);
 

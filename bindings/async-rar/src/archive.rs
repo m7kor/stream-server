@@ -13,13 +13,14 @@ use crate::ffi;
 // Callback function for UnRAR
 extern "C" fn rar_callback(msg: u32, user_data: isize, p1: isize, p2: isize) -> i32 {
     if msg == ffi::UCM_PROCESSDATA {
+        if p1 == 0 || p2 <= 0 {
+            return 1;
+        }
         let callback = unsafe { &mut *(user_data as *mut &mut dyn FnMut(&[u8]) -> bool) };
         let size = p2 as usize;
-        if size > 0 {
-            let data = unsafe { std::slice::from_raw_parts(p1 as *const u8, size) };
-            if !callback(data) {
-                return -1; // Abort operation
-            }
+        let data = unsafe { std::slice::from_raw_parts(p1 as *const u8, size) };
+        if !callback(data) {
+            return -1; // Abort operation
         }
     }
     1 // Continue

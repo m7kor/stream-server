@@ -484,6 +484,15 @@ impl tokio::io::AsyncRead for ChildStdoutReader {
     }
 }
 
+pub fn is_valid_info_hash(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    (trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
+        || (trimmed.len() == 32
+            && trimmed
+                .bytes()
+                .all(|b| matches!(b.to_ascii_uppercase(), b'A'..=b'Z' | b'2'..=b'7')))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,5 +603,15 @@ mod tests {
             "169.254.169.254".parse().unwrap()
         ));
         set_private_host_allowlist("");
+    }
+
+    #[test]
+    fn validates_hex_and_base32_info_hashes() {
+        assert!(is_valid_info_hash(
+            "0123456789abcdef0123456789abcdef01234567"
+        ));
+        assert!(is_valid_info_hash("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"));
+        assert!(!is_valid_info_hash("abc&tr=http://127.0.0.1:9999"));
+        assert!(!is_valid_info_hash("too-short"));
     }
 }

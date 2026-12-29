@@ -313,15 +313,13 @@ fn ensure_download_disk_ready(
         )
     })?;
 
-    let probe_path = root.join(".write-test");
-    std::fs::write(&probe_path, b"ok").map_err(|e| {
+    let _probe = tempfile::NamedTempFile::new_in(root).map_err(|e| {
         format!(
             "download cache path is not writable: {} ({})",
             root.display(),
             e
         )
     })?;
-    let _ = std::fs::remove_file(&probe_path);
 
     let existing_len = root
         .join(file_name)
@@ -367,6 +365,9 @@ pub async fn head_stream_video(
 ) -> Response {
     let request_start = Instant::now();
     let info_hash = info_hash.to_lowercase();
+    if !crate::net_security::is_valid_info_hash(&info_hash) {
+        return (StatusCode::BAD_REQUEST, "Invalid info hash").into_response();
+    }
     let query = PlaybackQuery::parse(query_str.as_deref());
     let is_download = query.download;
     let prefer_disk_stream = state.download_engine_disk_backed;
@@ -438,7 +439,11 @@ pub async fn head_stream_video(
         (0, size.saturating_sub(1), false)
     };
 
-    let content_length = end.saturating_sub(start) + 1;
+    let content_length = if size == 0 {
+        0
+    } else {
+        end.saturating_sub(start).saturating_add(1)
+    };
     let mut res_headers = header::HeaderMap::new();
     res_headers.insert(
         header::CONTENT_TYPE,
@@ -484,6 +489,9 @@ pub async fn stream_video(
 ) -> Response {
     let request_start = Instant::now();
     let info_hash = info_hash.to_lowercase();
+    if !crate::net_security::is_valid_info_hash(&info_hash) {
+        return (StatusCode::BAD_REQUEST, "Invalid info hash").into_response();
+    }
     let stream_id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
     let query = PlaybackQuery::parse(query_str.as_deref());
     let is_download = query.download;

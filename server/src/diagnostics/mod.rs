@@ -482,7 +482,13 @@ pub(crate) fn build_diagnostics_zip(state: &AppState) -> anyhow::Result<Vec<u8>>
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
 
+    const MAX_LOG_FILE_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_TOTAL_LOG_BYTES: usize = 64 * 1024 * 1024;
+    let mut total_log_bytes = 0usize;
     for info in recent_log_files(&state.log_dir, 20) {
+        if total_log_bytes >= MAX_TOTAL_LOG_BYTES {
+            break;
+        }
         let path = PathBuf::from(&info.path);
         if !path.is_file() {
             continue;
@@ -491,8 +497,12 @@ pub(crate) fn build_diagnostics_zip(state: &AppState) -> anyhow::Result<Vec<u8>>
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| "log".to_string());
+        let file = std::fs::File::open(&path)?;
+        let budget = MAX_LOG_FILE_BYTES.min(MAX_TOTAL_LOG_BYTES.saturating_sub(total_log_bytes));
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, budget as u64), &mut bytes)?;
+        total_log_bytes = total_log_bytes.saturating_add(bytes.len());
         zip.start_file(format!("logs/{name}"), options)?;
-        let bytes = std::fs::read(&path)?;
         zip.write_all(&bytes)?;
     }
 

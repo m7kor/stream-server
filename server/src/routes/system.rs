@@ -732,13 +732,11 @@ pub async fn probe_hwaccel() -> Vec<String> {
 
 async fn probe_hwaccel_uncached() -> Vec<String> {
     let mut profiles = Vec::new();
-    let output = match tokio::process::Command::new("ffmpeg")
-        .args(["-hide_banner", "-encoders"])
-        .output()
-        .await
-    {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
-        Err(_) => return profiles,
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.kill_on_drop(true).args(["-hide_banner", "-encoders"]);
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await {
+        Ok(Ok(o)) => String::from_utf8_lossy(&o.stdout).to_string(),
+        _ => return profiles,
     };
 
     if output.contains("h264_nvenc") {
@@ -950,6 +948,9 @@ pub async fn get_engine_stats(
     axum::extract::Path(info_hash): axum::extract::Path<String>,
 ) -> Response {
     let info_hash = info_hash.to_lowercase();
+    if !crate::net_security::is_valid_info_hash(&info_hash) {
+        return (StatusCode::BAD_REQUEST, "Invalid info hash").into_response();
+    }
 
     // Try to get existing engine, or auto-create from info hash
     let engine = if let Some(e) = state.download_engine.get_engine(&info_hash).await {
@@ -974,7 +975,14 @@ pub async fn get_engine_stats(
     };
 
     let stats = engine.get_statistics().await;
-    Json(serde_json::to_value(stats).unwrap()).into_response()
+    match serde_json::to_value(stats) {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to serialize stats: {}", e),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn get_file_stats(
@@ -983,6 +991,9 @@ pub async fn get_file_stats(
     RawQuery(query_str): RawQuery,
 ) -> Response {
     let info_hash = info_hash.to_lowercase();
+    if !crate::net_security::is_valid_info_hash(&info_hash) {
+        return (StatusCode::BAD_REQUEST, "Invalid info hash").into_response();
+    }
 
     // Try to get existing engine, or auto-create from info hash
     let engine = if let Some(e) = state.download_engine.get_engine(&info_hash).await {
@@ -1049,7 +1060,14 @@ pub async fn get_file_stats(
     } else {
         0.0
     };
-    Json(serde_json::to_value(stats).unwrap()).into_response()
+    match serde_json::to_value(stats) {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to serialize file stats: {}", e),
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]

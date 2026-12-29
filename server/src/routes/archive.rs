@@ -329,6 +329,23 @@ async fn create_session_internal(
         Err(status) => return (status, "Failed to select archive file").into_response(),
     };
 
+    const ARCHIVE_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+    const MAX_ARCHIVE_SESSIONS: usize = 64;
+    state
+        .archive_cache
+        .retain(|_, session| session.created.elapsed() < ARCHIVE_SESSION_TTL);
+    while state.archive_cache.len() >= MAX_ARCHIVE_SESSIONS {
+        let Some(oldest_key) = state
+            .archive_cache
+            .iter()
+            .min_by_key(|entry| entry.value().created)
+            .map(|entry| entry.key().clone())
+        else {
+            break;
+        };
+        state.archive_cache.remove(&oldest_key);
+    }
+
     state.archive_cache.insert(
         key.clone(),
         ArchiveSession {

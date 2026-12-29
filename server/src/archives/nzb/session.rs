@@ -26,6 +26,7 @@ pub struct NzbSession {
     pub key: String,
     pub config: NzbConfig,
     pub nzb: Arc<Nzb>,
+    pub created: std::time::Instant,
     pool: async_channel::Sender<NntpClient>,
     pool_receiver: async_channel::Receiver<NntpClient>,
 }
@@ -78,6 +79,7 @@ impl NzbSession {
             key,
             config,
             nzb: Arc::new(nzb),
+            created: std::time::Instant::now(),
             pool: tx,
             pool_receiver: rx,
         })

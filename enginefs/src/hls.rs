@@ -378,20 +378,26 @@ impl HlsEngine {
         let subs_group_id = "subs";
         let mut has_subtitles = false;
 
+        let sanitize_hls_attr = |s: &str| -> String {
+            s.chars()
+                .filter(|c| !matches!(c, '"' | '\r' | '\n') && !c.is_control())
+                .collect()
+        };
+
         for (i, sub) in subtitle_tracks.iter().enumerate() {
             has_subtitles = true;
             let lang = "und"; // We don't have lang in SubtitleTrack yet, default to und
-            let name = &sub.name;
+            let name = sanitize_hls_attr(&sub.name);
             let is_default = if i == 0 { "YES" } else { "NO" };
             let is_autoselect = "YES"; // Always autoselect for now to Ensure player sees them
 
             // URI for VTT subtitles
             // Uses the existing VTT endpoint: /{infoHash}/{fileIdx}/subtitles.vtt
             // But we need to use the sub.id which is the file_idx for the subtitle file
-            let sub_uri = format!(
+            let sub_uri = sanitize_hls_attr(&format!(
                 "{}/{}/{}/subtitles.vtt?{}",
                 base_url, info_hash, sub.id, query_str
-            );
+            ));
 
             m3u.push_str(&format!(
                 "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"{}\",LANGUAGE=\"{}\",NAME=\"{}\",DEFAULT={},AUTOSELECT={},URI=\"{}\"\n",
@@ -409,9 +415,9 @@ impl HlsEngine {
         // Generate EXT-X-MEDIA entries for each audio track
         let audio_group_id = "audio";
         for (i, audio) in audio_streams.iter().enumerate() {
-            let lang = audio.lang.as_deref().unwrap_or("und");
+            let lang = sanitize_hls_attr(audio.lang.as_deref().unwrap_or("und"));
             let fallback_name = format!("Audio {}", i + 1);
-            let name = audio.lang.as_deref().unwrap_or(&fallback_name);
+            let name = sanitize_hls_attr(audio.lang.as_deref().unwrap_or(&fallback_name));
             let is_default = if i == 0 || audio.is_default {
                 "YES"
             } else {
@@ -420,9 +426,13 @@ impl HlsEngine {
             let is_autoselect = is_default;
 
             // Use global stream index (audio.index) in URL for robustness
+            let audio_uri = sanitize_hls_attr(&format!(
+                "{}/hlsv2/{}/{}/audio-{}.m3u8?{}",
+                base_url, info_hash, file_idx, audio.index, query_str
+            ));
             m3u.push_str(&format!(
-                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{}\",LANGUAGE=\"{}\",NAME=\"{}\",DEFAULT={},AUTOSELECT={},URI=\"{}/hlsv2/{}/{}/audio-{}.m3u8?{}\"\n",
-                audio_group_id, lang, name, is_default, is_autoselect, base_url, info_hash, file_idx, audio.index, query_str
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{}\",LANGUAGE=\"{}\",NAME=\"{}\",DEFAULT={},AUTOSELECT={},URI=\"{}\"\n",
+                audio_group_id, lang, name, is_default, is_autoselect, audio_uri
             ));
         }
 

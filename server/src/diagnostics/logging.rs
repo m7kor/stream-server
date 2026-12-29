@@ -189,7 +189,6 @@ pub fn install_panic_hook() {
             .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
             .unwrap_or_else(|| "unknown".to_string());
         let message = panic_message(panic_info);
-        let memory = crate::diagnostics::process_memory_snapshot();
         let backtrace = Backtrace::force_capture();
 
         tracing::error!(
@@ -200,8 +199,6 @@ pub fn install_panic_hook() {
             process.id = std::process::id(),
             uptime_secs = uptime_secs(),
             active_direct_streams = active_direct_streams(),
-            rss_bytes = memory.rss_bytes,
-            virtual_memory_bytes = memory.virtual_memory_bytes,
             backtrace = %backtrace,
             "process panic captured"
         );

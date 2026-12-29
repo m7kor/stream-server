@@ -675,7 +675,9 @@ impl<H: TorrentHandle> Engine<H> {
         // Output to stdout
         cmd.arg("-");
 
-        let output = cmd.output().await?;
+        let output = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output())
+            .await
+            .map_err(|_| anyhow::anyhow!("FFmpeg subtitle extraction timed out"))??;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -697,22 +699,22 @@ async fn probe_embedded_subtitles(
         return Err(anyhow::anyhow!("Refusing non-local path for ffprobe"));
     }
     tracing::info!("[SUBTITLES] Executing ffprobe on: {}", path);
-    let output = tokio::process::Command::new("ffprobe")
-        .kill_on_drop(true)
-        .args([
-            "-v",
-            "quiet",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-print_format",
-            "json",
-            "-show_streams",
-            "-select_streams",
-            "s",
-            path,
-        ])
-        .output()
-        .await?;
+    let mut cmd = tokio::process::Command::new("ffprobe");
+    cmd.kill_on_drop(true).args([
+        "-v",
+        "quiet",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-print_format",
+        "json",
+        "-show_streams",
+        "-select_streams",
+        "s",
+        path,
+    ]);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("ffprobe subtitle probe timed out"))??;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

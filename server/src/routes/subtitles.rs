@@ -29,7 +29,7 @@ pub async fn opensub_hash(
 
     for (i, part) in parts.iter().enumerate() {
         if part.len() == 40 && hex::decode(part).is_ok() {
-            info_hash = Some(part.to_string());
+            info_hash = Some(part.to_ascii_lowercase());
             if i + 1 < parts.len() {
                 // Strip query string if present (e.g., "0?tr=..." -> "0")
                 let file_part = parts[i + 1].split('?').next().unwrap_or("");
@@ -100,7 +100,7 @@ pub async fn subtitles_tracks(
 
     for part in url.split('/') {
         if part.len() == 40 && hex::decode(part).is_ok() {
-            info_hash = Some(part.to_string());
+            info_hash = Some(part.to_ascii_lowercase());
             break;
         }
     }
@@ -282,9 +282,12 @@ fn apply_subtitle_offset(content: &str, offset_ms: i64) -> String {
         return content.to_string();
     }
 
-    let regex = match regex::Regex::new(r"(\d{2}):(\d{2}):(\d{2})([,.])(\d{3})") {
-        Ok(regex) => regex,
-        Err(_) => return content.to_string(),
+    static TIMESTAMP_RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    let Some(regex) = TIMESTAMP_RE
+        .get_or_init(|| regex::Regex::new(r"(\d{2}):(\d{2}):(\d{2})([,.])(\d{3})").ok())
+        .as_ref()
+    else {
+        return content.to_string();
     };
 
     regex
@@ -293,9 +296,13 @@ fn apply_subtitle_offset(content: &str, offset_ms: i64) -> String {
             let minutes = caps[2].parse::<i64>().unwrap_or(0);
             let seconds = caps[3].parse::<i64>().unwrap_or(0);
             let millis = caps[5].parse::<i64>().unwrap_or(0);
-            let total =
-                (hours * 3_600_000 + minutes * 60_000 + seconds * 1_000 + millis + offset_ms)
-                    .max(0);
+            let total = hours
+                .saturating_mul(3_600_000)
+                .saturating_add(minutes.saturating_mul(60_000))
+                .saturating_add(seconds.saturating_mul(1_000))
+                .saturating_add(millis)
+                .saturating_add(offset_ms)
+                .max(0);
             let h = total / 3_600_000;
             let m = (total % 3_600_000) / 60_000;
             let s = (total % 60_000) / 1_000;

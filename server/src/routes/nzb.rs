@@ -243,6 +243,23 @@ async fn create_session_internal(
 
     let first_file_subject = session.nzb.files.first().map(|f| f.subject.clone());
 
+    const NZB_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+    const MAX_NZB_SESSIONS: usize = 64;
+    state
+        .nzb_sessions
+        .retain(|_, session| session.created.elapsed() < NZB_SESSION_TTL);
+    while state.nzb_sessions.len() >= MAX_NZB_SESSIONS {
+        let Some(oldest_key) = state
+            .nzb_sessions
+            .iter()
+            .min_by_key(|entry| entry.value().created)
+            .map(|entry| entry.key().clone())
+        else {
+            break;
+        };
+        state.nzb_sessions.remove(&oldest_key);
+    }
+
     state.nzb_sessions.insert(key.clone(), session);
     tracing::info!("Created NZB session {}", key);
 

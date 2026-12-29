@@ -23,6 +23,8 @@ use tracing::warn;
 /// still playable; the bound exists to keep hovering over a poster from
 /// spawning an extractor process per frame.
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_CACHE_ENTRIES: usize = 512;
+const YTDLP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Prefer a single file that already carries audio and video. `b` falls back to
 /// the best progressive format when the mp4 variant is missing; formats that
@@ -84,18 +86,22 @@ async fn resolve(state: &AppState, video_id: &str) -> Result<ResolvedStream, Res
         ResolveError::Unavailable(error.to_string())
     })?;
 
-    let output = ytdlp::command(&binary)
-        .args([
-            "--quiet",
-            "--no-warnings",
-            "--no-playlist",
-            "--dump-single-json",
-            "--format",
-            FORMAT_SELECTOR,
-            &format!("https://www.youtube.com/watch?v={video_id}"),
-        ])
-        .output()
+    let mut cmd = ytdlp::command(&binary);
+    cmd.kill_on_drop(true).args([
+        "--quiet",
+        "--no-warnings",
+        "--no-playlist",
+        "--dump-single-json",
+        "--format",
+        FORMAT_SELECTOR,
+        &format!("https://www.youtube.com/watch?v={video_id}"),
+    ]);
+    let output = tokio::time::timeout(YTDLP_TIMEOUT, cmd.output())
         .await
+        .map_err(|_| {
+            warn!(video_id, "yt-dlp timed out");
+            ResolveError::Extraction("yt-dlp timed out".to_owned())
+        })?
         .map_err(|error| {
             warn!(%error, path = %binary.display(), "could not run yt-dlp");
             ResolveError::Unavailable(format!("could not run yt-dlp: {error}"))
@@ -117,6 +123,15 @@ async fn resolve(state: &AppState, video_id: &str) -> Result<ResolvedStream, Res
         ResolveError::NoFormat
     })?;
 
+    CACHE.retain(|_, (ts, _)| ts.elapsed() < CACHE_TTL);
+    if CACHE.len() >= MAX_CACHE_ENTRIES
+        && let Some(oldest_key) = CACHE
+            .iter()
+            .min_by_key(|entry| entry.value().0)
+            .map(|entry| entry.key().clone())
+    {
+        CACHE.remove(&oldest_key);
+    }
     CACHE.insert(video_id.to_owned(), (Instant::now(), stream.clone()));
     Ok(stream)
 }

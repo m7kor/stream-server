@@ -146,7 +146,6 @@ pub async fn transcode(
 
     Response::builder()
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::TRANSFER_ENCODING, "chunked")
         .header("transferMode.dlna.org", "Streaming")
         .header(
             "contentFeatures.dlna.org",

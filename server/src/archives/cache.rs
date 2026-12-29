@@ -121,12 +121,20 @@ impl AsyncWrite for CacheWriter {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        // Guard against decompression bombs while permitting large 4K media files.
+        const MAX_EXTRACTED_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+        let current = self.state_tx.borrow().written_bytes;
+        if current.saturating_add(buf.len() as u64) > MAX_EXTRACTED_ARCHIVE_BYTES {
+            let err = "Archive extraction exceeded maximum allowed size".to_string();
+            self.set_error(err.clone());
+            return Poll::Ready(Err(io::Error::other(err)));
+        }
         let poll = Pin::new(&mut self.file).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = poll
             && n > 0
         {
             self.state_tx.send_modify(|state| {
-                state.written_bytes += n as u64;
+                state.written_bytes = state.written_bytes.saturating_add(n as u64);
             });
             self.notify.notify_waiters();
         }

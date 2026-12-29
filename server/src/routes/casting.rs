@@ -136,7 +136,7 @@ pub async fn transcode(
         )
             .into_response();
     };
-    let stream = ReaderStream::new(stdout);
+    let stream = ReaderStream::new(net_security::ChildStdoutReader::new(child, stdout));
 
     let content_type = if is_fmp4 {
         "video/mp4"

@@ -161,6 +161,9 @@ impl ArchiveReader for SevenZHandler {
 
                 if let Err(e) = res {
                     tracing::error!("7z extraction failed: {}", e);
+                    if let Ok(controller) = writer.try_clone_sync() {
+                        controller.set_error(e.to_string());
+                    }
                 }
             });
 

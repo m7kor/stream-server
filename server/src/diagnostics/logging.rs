@@ -41,7 +41,7 @@ fn format_headers(headers: &axum::http::HeaderMap) -> String {
     fn is_sensitive(name: &axum::http::HeaderName) -> bool {
         matches!(
             name.as_str(),
-            "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+            "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-stremio-token"
         )
     }
 

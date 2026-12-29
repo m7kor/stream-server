@@ -78,6 +78,7 @@ impl ProgressiveCache {
             _video_file_size: total_size,
             notify: notify.clone(),
             path: temp_path.clone(),
+            _temp_file_handle: handle.clone(),
         };
 
         Ok((
@@ -100,6 +101,7 @@ impl ProgressiveCache {
             pos: 0,
             total_size: self.total_size,
             notify: self.notify.clone(),
+            _temp_file_handle: self._temp_file_handle.clone(),
         })
     }
 }
@@ -110,6 +112,7 @@ pub struct CacheWriter {
     _video_file_size: Option<u64>,
     notify: Arc<Notify>,
     path: PathBuf, // kept for sync writer creation
+    _temp_file_handle: Arc<NamedTempFile>,
 }
 
 impl AsyncWrite for CacheWriter {
@@ -215,6 +218,7 @@ pub struct ProgressiveReader {
     pos: u64,
     total_size: Option<u64>,
     notify: Arc<Notify>,
+    _temp_file_handle: Arc<NamedTempFile>,
 }
 
 impl AsyncRead for ProgressiveReader {
@@ -248,21 +252,34 @@ impl AsyncRead for ProgressiveReader {
                 // `File` (tokio) is usually unbuffered direct syscalls (mostly).
                 // Let's assume it's safe.
 
+                // `ReadBuf::take` creates a detached cursor, so propagate bytes
+                // written into `sub_buf` back to `buf` explicitly.
                 let mut sub_buf = buf.take(needed);
-                let start_filled = sub_buf.filled().len();
                 let poll = Pin::new(&mut self.file).poll_read(cx, &mut sub_buf);
 
                 match poll {
                     Poll::Ready(Ok(())) => {
-                        let bytes_read = sub_buf.filled().len() - start_filled;
-                        if bytes_read == 0 && needed > 0 {
-                            // Should theoretically not happen if written_bytes > pos
-                            // But could happen if seek pointer is messed up?
-                            // Or filesystem lag?
-                            // Return pending to wait for more?
-                        } else {
-                            self.pos += bytes_read as u64;
+                        let bytes_read = sub_buf.filled().len();
+                        if bytes_read > 0 {
+                            // Safety: `poll_read` initialized `bytes_read` bytes
+                            // at the start of `buf`'s unfilled region.
+                            unsafe {
+                                buf.assume_init(bytes_read);
+                            }
+                            buf.advance(bytes_read);
+                            self.pos = self.pos.saturating_add(bytes_read as u64);
                             return Poll::Ready(Ok(()));
+                        }
+                        if current_state.is_complete {
+                            return Poll::Ready(Ok(()));
+                        }
+                        // Avoid a busy spin when underlying storage lags behind
+                        // `written_bytes`: park on the cache notifier.
+                        let notified = self.notify.notified();
+                        tokio::pin!(notified);
+                        match notified.poll(cx) {
+                            Poll::Ready(()) => continue,
+                            Poll::Pending => return Poll::Pending,
                         }
                     }
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),

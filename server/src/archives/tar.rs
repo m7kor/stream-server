@@ -109,15 +109,23 @@ impl AsyncRead for AsyncRawFileSlice {
         // But the underlying file is larger than our slice.
         // So we MUST limit.
 
+        // `ReadBuf::take` creates a detached cursor, so propagate bytes
+        // written into `sub_buf` back to `buf` explicitly.
         let mut sub_buf = buf.take(want);
-        let start_filled = sub_buf.filled().len();
-
         let poll = Pin::new(&mut self.file).poll_read(cx, &mut sub_buf);
 
         match poll {
             Poll::Ready(Ok(())) => {
-                let n = sub_buf.filled().len() - start_filled;
-                self.pos += n as u64;
+                let n = sub_buf.filled().len();
+                if n > 0 {
+                    // Safety: `poll_read` initialized `n` bytes at the start of
+                    // `buf`'s unfilled region.
+                    unsafe {
+                        buf.assume_init(n);
+                    }
+                    buf.advance(n);
+                    self.pos = self.pos.saturating_add(n as u64);
+                }
                 Poll::Ready(Ok(()))
             }
             other => other,

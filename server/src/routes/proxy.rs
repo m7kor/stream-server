@@ -58,6 +58,31 @@ pub async fn proxy_handler(
 
     if let Some(d) = params.get("d") {
         target_url = d.clone();
+        if let Some(q) = raw_query.as_deref() {
+            for (key, val) in url::form_urlencoded::parse(q.as_bytes()) {
+                match key.as_ref() {
+                    "h" => {
+                        if let Some((name, value)) = val.split_once(':') {
+                            let trimmed_name = name.trim();
+                            if is_allowed_custom_req_header(trimmed_name) {
+                                custom_headers
+                                    .push((trimmed_name.to_string(), value.trim().to_string()));
+                            }
+                        }
+                    }
+                    "r" => {
+                        if let Some((name, value)) = val.split_once(':') {
+                            let trimmed_name = name.trim();
+                            if is_allowed_custom_res_header(trimmed_name) {
+                                custom_response_headers
+                                    .push((trimmed_name.to_string(), value.trim().to_string()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     } else {
         is_path_format = true;
         let (query_seg, path_seg) = match rest.split_once('/') {
@@ -218,15 +243,12 @@ pub async fn proxy_handler(
 }
 
 fn build_proxy_uri(absolute_uri: &str, custom_headers: &[(String, String)]) -> String {
-    if custom_headers.is_empty() {
-        return format!("/proxy/?d={}", urlencoding::encode(absolute_uri));
-    }
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
     serializer.append_pair("d", absolute_uri);
     for (name, value) in custom_headers {
         serializer.append_pair("h", &format!("{name}:{value}"));
     }
-    format!("/proxy/{}/", serializer.finish())
+    format!("/proxy/?{}", serializer.finish())
 }
 
 fn rewrite_playlist(body: &str, base_url: &Url, custom_headers: &[(String, String)]) -> String {
@@ -300,7 +322,7 @@ mod tests {
         let headers = vec![("Referer".to_string(), "https://site.example".to_string())];
         let body = "#EXTM3U\nseg0.ts\n";
         let out = rewrite_playlist(body, &base, &headers);
-        assert!(out.contains("/proxy/"));
+        assert!(out.contains("/proxy/?"));
         assert!(out.contains("h=Referer%3Ahttps%3A%2F%2Fsite.example"));
         assert!(out.contains("https%3A%2F%2Fcdn.example.com%2Flive%2Fseg0.ts"));
     }

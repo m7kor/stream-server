@@ -163,7 +163,7 @@ async fn stream_via_curl(url: &str, filename: &str) -> Response {
         None => return (StatusCode::INTERNAL_SERVER_ERROR, "No stdout").into_response(),
     };
 
-    let stream = ReaderStream::new(stdout);
+    let stream = ReaderStream::new(net_security::ChildStdoutReader::new(child, stdout));
     let content_type = mime_guess::from_path(filename)
         .first_or_octet_stream()
         .to_string();

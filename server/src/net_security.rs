@@ -333,6 +333,33 @@ pub fn verify_bytes_sha256(bytes: &[u8], expected_hex: &str) -> bool {
         == 0
 }
 
+/// Wraps a spawned child process alongside its piped `stdout` so the child
+/// stays alive for the full lifetime of an HTTP response stream and is killed
+/// only when the stream finishes or the client disconnects.
+pub struct ChildStdoutReader {
+    _child: tokio::process::Child,
+    stdout: tokio::process::ChildStdout,
+}
+
+impl ChildStdoutReader {
+    pub fn new(child: tokio::process::Child, stdout: tokio::process::ChildStdout) -> Self {
+        Self {
+            _child: child,
+            stdout,
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for ChildStdoutReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

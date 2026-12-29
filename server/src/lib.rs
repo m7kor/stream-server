@@ -464,8 +464,27 @@ async fn run_inner(
         },
     };
 
+    let effective_cache_dir = {
+        let configured = PathBuf::from(settings.cache_root.trim());
+        if !settings.cache_root.trim().is_empty() && configured != cache_dir {
+            match std::fs::create_dir_all(&configured) {
+                Ok(()) => configured,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %configured.display(),
+                        error = %err,
+                        "Configured cacheRoot is not usable; falling back to default cache dir"
+                    );
+                    cache_dir.clone()
+                }
+            }
+        } else {
+            cache_dir.clone()
+        }
+    };
+
     let (download_engine, download_engine_disk_backed) = match EngineFS::new_disk_backed(
-        cache_dir.clone(),
+        effective_cache_dir.clone(),
         backend_config.clone(),
         Some(tracker_storage.clone()),
     )
@@ -478,7 +497,7 @@ async fn run_inner(
                 "Disk-backed download engine unavailable at startup; download=1 will use memory-only mode"
             );
             let engine_fs = EngineFS::new_with_storage(
-                cache_dir.clone(),
+                effective_cache_dir.clone(),
                 backend_config,
                 Some(tracker_storage),
             )

@@ -6,12 +6,25 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, path::Path};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const SERVER_WINDOWS_ASSET_NAME: &str = "stream-server-windows-amd64.exe";
 pub const STREMIO_RUNTIME_WINDOWS_ASSET_NAME: &str = "stremio-runtime-windows-amd64.exe";
 pub const UPDATER_WINDOWS_ASSET_NAME: &str = "stream-server-updater-windows-amd64.exe";
 pub const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+pub const MSI_ASSET_NAME: &str = "stream-server-windows-amd64.msi";
+pub const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_CHECKSUM_BYTES: usize = 1024 * 1024;
+
+pub fn is_safe_asset_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.chars().any(|c| c.is_control() || c == ':')
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,8 +61,19 @@ pub fn select_required_assets(assets: &[GitHubAsset]) -> Result<RequiredAssets, 
     let checksums = find_asset(assets, CHECKSUMS_ASSET_NAME)?;
     let msi = assets
         .iter()
-        .find(|asset| asset.name.to_ascii_lowercase().ends_with(".msi"))
+        .find(|asset| asset.name == MSI_ASSET_NAME)
         .map(ReleaseAssetInfo::from);
+    for asset in [&server, &runtime, &updater, &checksums]
+        .into_iter()
+        .chain(msi.iter())
+    {
+        if !is_safe_asset_name(&asset.name) {
+            return Err(UpdateError::invalid_release(format!(
+                "release asset name is not allowed: {}",
+                asset.name
+            )));
+        }
+    }
 
     Ok(RequiredAssets {
         server,
@@ -107,14 +131,31 @@ pub async fn fetch_checksum_text(
     client: &reqwest::Client,
     asset: &ReleaseAssetInfo,
 ) -> Result<String, UpdateError> {
-    let text = client
+    let response = client
         .get(&asset.download_url)
         .send()
         .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    Ok(text)
+        .error_for_status()?;
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_CHECKSUM_BYTES as u64)
+    {
+        return Err(UpdateError::invalid_release(
+            "checksum manifest exceeds maximum size",
+        ));
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if body.len().saturating_add(chunk.len()) > MAX_CHECKSUM_BYTES {
+            return Err(UpdateError::invalid_release(
+                "checksum manifest exceeds maximum size",
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 pub async fn download_asset(
@@ -122,6 +163,12 @@ pub async fn download_asset(
     asset: &ReleaseAssetInfo,
     dest: &Path,
 ) -> Result<(), UpdateError> {
+    if !is_safe_asset_name(&asset.name) {
+        return Err(UpdateError::invalid_release(format!(
+            "release asset name is not allowed: {}",
+            asset.name
+        )));
+    }
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -131,21 +178,67 @@ pub async fn download_asset(
         .send()
         .await?
         .error_for_status()?;
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_ASSET_BYTES)
+    {
+        return Err(UpdateError::invalid_release(format!(
+            "asset {} exceeds maximum download size",
+            asset.name
+        )));
+    }
     let mut stream = response.bytes_stream();
     let mut file = tokio::fs::File::create(dest).await?;
+    let mut total: u64 = 0;
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
+        total = total.saturating_add(chunk.len() as u64);
+        if total > MAX_ASSET_BYTES {
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(UpdateError::invalid_release(format!(
+                "asset {} exceeds maximum download size",
+                asset.name
+            )));
+        }
         file.write_all(&chunk).await?;
     }
     file.flush().await?;
+    drop(file);
+    if asset.size > 0 && total != asset.size {
+        let _ = tokio::fs::remove_file(dest).await;
+        return Err(UpdateError::invalid_release(format!(
+            "asset {} size mismatch: expected {}, received {}",
+            asset.name, asset.size, total
+        )));
+    }
     Ok(())
 }
 
 pub async fn sha256_file(path: &Path) -> Result<String, UpdateError> {
-    let data = tokio::fs::read(path).await?;
-    let digest = Sha256::digest(&data);
-    Ok(hex::encode(digest))
+    let mut file = tokio::fs::File::open(path).await?;
+    if file.metadata().await?.len() > MAX_ASSET_BYTES {
+        return Err(UpdateError::invalid_release(
+            "asset exceeds maximum checksum size",
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let read = file.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > MAX_ASSET_BYTES {
+            return Err(UpdateError::invalid_release(
+                "asset exceeds maximum checksum size",
+            ));
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 pub async fn verify_file_checksum(

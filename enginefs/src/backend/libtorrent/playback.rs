@@ -422,8 +422,10 @@ impl PauseSilenceTracker {
             return false;
         }
 
-        now.duration_since(self.stable_since.expect("stable timestamp initialized"))
-            >= PAUSE_QUIET_CONFIRMATION
+        let Some(stable_since) = self.stable_since else {
+            return false;
+        };
+        now.duration_since(stable_since) >= PAUSE_QUIET_CONFIRMATION
     }
 }
 

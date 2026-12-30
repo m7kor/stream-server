@@ -107,7 +107,11 @@ impl ArchiveReader for ZipHandler {
             .position(|e| e.filename().as_str().unwrap_or_default() == path)
             .ok_or(anyhow!("File not found in archive"))?;
 
-        let entry = archive.file().entries().get(index).unwrap();
+        let entry = archive
+            .file()
+            .entries()
+            .get(index)
+            .ok_or_else(|| anyhow!("File not found in archive"))?;
         let size = entry.uncompressed_size();
 
         // Use ProgressiveCache for robust seeking

@@ -445,17 +445,19 @@ pub async fn head_stream_video(
         end.saturating_sub(start).saturating_add(1)
     };
     let mut res_headers = header::HeaderMap::new();
-    res_headers.insert(
-        header::CONTENT_TYPE,
-        content_type_for_name(name).parse().unwrap(),
-    );
+    let content_type = header::HeaderValue::from_str(content_type_for_name(name))
+        .unwrap_or_else(|_| header::HeaderValue::from_static("application/octet-stream"));
+    res_headers.insert(header::CONTENT_TYPE, content_type);
     res_headers.insert(header::CONTENT_LENGTH, content_length.into());
-    res_headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
-    if is_partial {
-        res_headers.insert(
-            header::CONTENT_RANGE,
-            format!("bytes {}-{}/{}", start, end, size).parse().unwrap(),
-        );
+    res_headers.insert(
+        header::ACCEPT_RANGES,
+        header::HeaderValue::from_static("bytes"),
+    );
+    if is_partial
+        && let Ok(content_range) =
+            header::HeaderValue::from_str(&format!("bytes {}-{}/{}", start, end, size))
+    {
+        res_headers.insert(header::CONTENT_RANGE, content_range);
     }
     if is_download {
         res_headers.insert(
@@ -860,15 +862,20 @@ pub async fn stream_video(
             "media file detected"
         );
 
-        res_headers.insert(header::CONTENT_TYPE, mime.parse().unwrap());
+        let mime_header = header::HeaderValue::from_str(mime)
+            .unwrap_or_else(|_| header::HeaderValue::from_static("application/octet-stream"));
+        res_headers.insert(header::CONTENT_TYPE, mime_header);
 
         res_headers.insert(header::CONTENT_LENGTH, content_length.into());
-        res_headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
-        if is_partial {
-            res_headers.insert(
-                header::CONTENT_RANGE,
-                format!("bytes {}-{}/{}", start, end, size).parse().unwrap(),
-            );
+        res_headers.insert(
+            header::ACCEPT_RANGES,
+            header::HeaderValue::from_static("bytes"),
+        );
+        if is_partial
+            && let Ok(content_range) =
+                header::HeaderValue::from_str(&format!("bytes {}-{}/{}", start, end, size))
+        {
+            res_headers.insert(header::CONTENT_RANGE, content_range);
         }
         if is_download {
             res_headers.insert(

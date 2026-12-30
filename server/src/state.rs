@@ -115,7 +115,7 @@ impl AppState {
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        tokio::fs::write(&self.settings_path, json).await?;
+        write_settings_file(&self.settings_path, json).await?;
         tracing::info!("Settings saved to {:?}", self.settings_path);
         Ok(())
     }
@@ -248,11 +248,51 @@ impl enginefs::TrackerStorage for TrackerStorageBridge {
                 return;
             }
 
-            if let Err(e) = tokio::fs::write(&settings_path, json).await {
+            if let Err(e) = write_settings_file(&settings_path, json).await {
                 tracing::error!("Failed to save settings after tracker update: {}", e);
             } else {
                 tracing::debug!("Saved cached trackers to settings");
             }
         });
     }
+}
+
+/// Writes settings with owner-only permissions and an atomic replace so proxy
+/// credentials are not world-readable or left half-written after a crash.
+async fn write_settings_file(path: &std::path::Path, json: String) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write;
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let tmp = parent.join(format!(
+            ".{}.{}.tmp",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("settings"),
+            uuid::Uuid::new_v4()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        if let Err(error) = file
+            .write_all(json.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+        drop(file);
+        if let Err(error) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }

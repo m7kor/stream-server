@@ -30,11 +30,25 @@ pub struct StagedUpdate {
     pub hashes: HashMap<String, String>,
 }
 
+fn is_safe_version_component(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && !version.contains("..")
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+}
+
 pub async fn stage_update(
     client: &reqwest::Client,
     staging_root: PathBuf,
     candidate: &UpdateCandidate,
 ) -> Result<StagedUpdate, UpdateError> {
+    if !is_safe_version_component(&candidate.version) {
+        return Err(UpdateError::invalid_release(
+            "release version is not a safe path component",
+        ));
+    }
     let dir = staging_root.join(format!("v{}", candidate.version));
     if dir.exists() {
         tokio::fs::remove_dir_all(&dir).await?;
@@ -89,6 +103,11 @@ async fn download_and_verify(
     asset: &ReleaseAssetInfo,
     checksums: &HashMap<String, String>,
 ) -> Result<PathBuf, UpdateError> {
+    if !super::assets::is_safe_asset_name(&asset.name) {
+        return Err(UpdateError::invalid_release(
+            "release asset name is not allowed",
+        ));
+    }
     let dest = dir.join(&asset.name);
     download_asset(client, asset, &dest).await?;
     verify_file_checksum(asset, &dest, checksums).await?;

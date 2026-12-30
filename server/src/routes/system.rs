@@ -450,7 +450,16 @@ pub async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 pub async fn update_settings(state: &AppState, payload: &Value) -> anyhow::Result<()> {
-    tracing::debug!("update_settings: received payload: {:?}", payload);
+    // Never log the raw payload: it can contain proxy credentials.
+    let mut logged_payload = payload.clone();
+    if let Some(obj) = logged_payload.as_object_mut() {
+        for key in ["btProxyPassword", "bt_proxy_password"] {
+            if obj.contains_key(key) {
+                obj.insert(key.to_owned(), json!("[redacted]"));
+            }
+        }
+    }
+    tracing::debug!("update_settings: received payload: {:?}", logged_payload);
 
     // Merge with existing settings
     let mut settings = state.settings.write().await;
@@ -732,7 +741,7 @@ pub async fn probe_hwaccel() -> Vec<String> {
 
 async fn probe_hwaccel_uncached() -> Vec<String> {
     let mut profiles = Vec::new();
-    let mut cmd = tokio::process::Command::new("ffmpeg");
+    let mut cmd = tokio::process::Command::new(crate::ffmpeg_setup::ffmpeg_binary());
     cmd.kill_on_drop(true).args(["-hide_banner", "-encoders"]);
     let output = match tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await {
         Ok(Ok(o)) => String::from_utf8_lossy(&o.stdout).to_string(),
@@ -783,7 +792,7 @@ async fn probe_hwaccel_uncached() -> Vec<String> {
 }
 
 async fn verify_h264_encoder(encoder: &str) -> bool {
-    let mut cmd = tokio::process::Command::new("ffmpeg");
+    let mut cmd = tokio::process::Command::new(crate::ffmpeg_setup::ffmpeg_binary());
     cmd.kill_on_drop(true);
     cmd.args([
         "-hide_banner",

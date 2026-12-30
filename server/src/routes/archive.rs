@@ -57,6 +57,23 @@ pub fn router() -> Router<AppState> {
 
 const MAX_ARCHIVE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const ARCHIVE_DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_LZ_PARAM_BYTES: usize = 256 * 1024;
+const MAX_LZ_JSON_CHARS: usize = 2 * 1024 * 1024;
+const MAX_SESSION_KEY_LEN: usize = 256;
+
+fn validate_session_key(key: &str) -> Result<(), StatusCode> {
+    if key.is_empty()
+        || key.len() > MAX_SESSION_KEY_LEN
+        || key.starts_with("torrent:")
+        || key.starts_with("local:")
+        || key.contains('/')
+        || key.contains('\\')
+        || key.chars().any(|c| c.is_control())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
 
 async fn resolve_path(
     raw_url: &str,
@@ -66,7 +83,8 @@ async fn resolve_path(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    tracing::info!("Downloading archive from URL: {}", parsed);
+    let log_url = net_security::redacted_url_for_log(&parsed);
+    tracing::info!("Downloading archive from URL: {}", log_url);
     let (response, _) = net_security::safe_fetch_with_redirects(
         reqwest::Method::GET,
         parsed.clone(),
@@ -76,12 +94,12 @@ async fn resolve_path(
     )
     .await
     .map_err(|err| {
-        tracing::error!("Rejected/failed archive fetch {}: {}", parsed, err);
+        tracing::error!("Rejected/failed archive fetch {}: {}", log_url, err);
         err.status
     })?;
 
     if !response.status().is_success() {
-        tracing::error!("URL {} returned status {}", parsed, response.status());
+        tracing::error!("URL {} returned status {}", log_url, response.status());
         return Err(StatusCode::NOT_FOUND);
     }
     if let Some(len) = response.content_length()
@@ -124,7 +142,12 @@ async fn resolve_path(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    tracing::info!("Downloaded {} bytes from {} to {:?}", written, parsed, path);
+    tracing::info!(
+        "Downloaded {} bytes from {} to {:?}",
+        written,
+        log_url,
+        path
+    );
     Ok((path, Some(std::sync::Arc::new(temp_file))))
 }
 
@@ -133,8 +156,14 @@ fn parse_create_request(
     body: &axum::body::Bytes,
 ) -> Result<ArchiveCreateRequest, String> {
     let value = if let Some(lz) = lz {
+        if lz.len() > MAX_LZ_PARAM_BYTES {
+            return Err("lz payload is too large".to_string());
+        }
         let utf16 = lz_str::decompress_from_encoded_uri_component(&lz)
             .ok_or_else(|| "Failed to decompress lz payload".to_string())?;
+        if utf16.len() > MAX_LZ_JSON_CHARS {
+            return Err("decompressed lz payload is too large".to_string());
+        }
         let json =
             String::from_utf16(&utf16).map_err(|_| "Invalid UTF-16 in lz payload".to_string())?;
         serde_json::from_str::<serde_json::Value>(&json)
@@ -297,6 +326,9 @@ async fn create_session_internal(
     query: CreateQuery,
     body: axum::body::Bytes,
 ) -> Response {
+    if let Err(status) = validate_session_key(&key) {
+        return (status, "Invalid archive session key").into_response();
+    }
     let payload = match parse_create_request(query.lz, &body) {
         Ok(payload) => payload,
         Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
@@ -377,6 +409,8 @@ async fn stream_content_query(
 ) -> Result<Response, StatusCode> {
     let file = if let Some(file) = params.file {
         file
+    } else if params.key.starts_with("local:") || params.key.starts_with("torrent:") {
+        return Err(StatusCode::BAD_REQUEST);
     } else {
         let session = state
             .archive_cache
@@ -433,13 +467,17 @@ async fn stream_file(
         if parts.len() < 2 {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let hash_part = parts[0].strip_prefix("torrent:").unwrap();
+        let Some(hash_part) = parts[0].strip_prefix("torrent:") else {
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        if !net_security::is_valid_info_hash(hash_part) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
         // The path part inside the torrent:
         let archive_internal_path = parts.iter().skip(1).copied().collect::<Vec<_>>().join("/");
 
         let engine = &state.engine;
         // EngineFS uses string info_hash
-        // let sha_hash = crate::engine::SHA1::from_hex(&hash_part).map_err(|_| StatusCode::BAD_REQUEST)?;
 
         if let Some(engine_instance) = engine.get_engine(hash_part).await {
             // engine_instance is Arc<Engine<H>>
@@ -560,9 +598,23 @@ async fn stream_file(
         };
         drop(settings);
 
-        let session_map = state.archive_cache.clone();
-        let session = session_map.get(key).ok_or(StatusCode::NOT_FOUND)?;
-        let path = session.path.clone();
+        let path = if let Some(archive_key) = key.strip_prefix("local:") {
+            // Local add-on archives are resolved only through paths registered by
+            // the scanner, never from arbitrary client-supplied filesystem paths.
+            let archives = state
+                .local_index
+                .archives
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            archives
+                .get(archive_key)
+                .map(PathBuf::from)
+                .ok_or(StatusCode::NOT_FOUND)?
+        } else {
+            let session_map = state.archive_cache.clone();
+            let session = session_map.get(key).ok_or(StatusCode::NOT_FOUND)?;
+            session.path.clone()
+        };
         crate::archives::get_archive_reader_with_config(&path, cache_config)
             .await
             .map_err(|e| {

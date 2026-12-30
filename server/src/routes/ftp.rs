@@ -37,16 +37,29 @@ async fn ftp_unsupported() -> Response {
     compat::unsupported("FTP create/session compatibility routes")
 }
 
+const MAX_LZ_PARAM_BYTES: usize = 256 * 1024;
+const MAX_LZ_JSON_CHARS: usize = 2 * 1024 * 1024;
+
 async fn stream_ftp(Path(filename): Path<String>, Query(params): Query<FtpQuery>) -> Response {
     let lz_data = match params.lz {
         Some(lz) => lz,
         None => return (StatusCode::BAD_REQUEST, "Missing lz parameter").into_response(),
     };
+    if lz_data.len() > MAX_LZ_PARAM_BYTES {
+        return (StatusCode::BAD_REQUEST, "lz payload is too large").into_response();
+    }
 
     let utf16_data = match lz_str::decompress_from_encoded_uri_component(&lz_data) {
         Some(s) => s,
         None => return (StatusCode::BAD_REQUEST, "Failed to decompress lz data").into_response(),
     };
+    if utf16_data.len() > MAX_LZ_JSON_CHARS {
+        return (
+            StatusCode::BAD_REQUEST,
+            "decompressed lz payload is too large",
+        )
+            .into_response();
+    }
     let json_str = match String::from_utf16(&utf16_data) {
         Ok(s) => s,
         Err(_) => return (StatusCode::BAD_REQUEST, "Invalid UTF-16 in lz data").into_response(),
@@ -130,6 +143,17 @@ async fn stream_http(url: url::Url, filename: &str) -> Response {
 async fn stream_via_curl(url: &str, filename: &str) -> Response {
     use tokio_util::io::ReaderStream;
 
+    static FTP_SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let slots = FTP_SLOTS.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+    let Ok(permit) = slots.clone().try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many concurrent FTP streams",
+        )
+            .into_response();
+    };
+
     let mut cmd = tokio::process::Command::new("curl");
     cmd.kill_on_drop(true)
         .args([
@@ -163,7 +187,8 @@ async fn stream_via_curl(url: &str, filename: &str) -> Response {
         None => return (StatusCode::INTERNAL_SERVER_ERROR, "No stdout").into_response(),
     };
 
-    let stream = ReaderStream::new(net_security::ChildStdoutReader::new(child, stdout));
+    let stream =
+        ReaderStream::new(net_security::ChildStdoutReader::new(child, stdout).with_permit(permit));
     let content_type = mime_guess::from_path(filename)
         .first_or_octet_stream()
         .to_string();

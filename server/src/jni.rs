@@ -60,9 +60,11 @@ pub unsafe extern "C" fn Java_com_stremio_mobile_server_JniStreamingServerContro
             }
         };
 
-        let mut handle_lock = SERVER_HANDLE.lock().unwrap();
-        if handle_lock.is_some() {
-            let bound_addr = handle_lock.as_ref().unwrap().bound_http_addr();
+        let mut handle_lock = SERVER_HANDLE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(handle) = handle_lock.as_ref() {
+            let bound_addr = handle.bound_http_addr();
             let url = format!("http://{}", bound_addr);
             return Ok(env.new_string(url)?.into_raw());
         }
@@ -102,7 +104,9 @@ pub unsafe extern "C" fn Java_com_stremio_mobile_server_JniStreamingServerContro
     _env: EnvUnowned,
     _class: JClass,
 ) {
-    let mut handle_lock = SERVER_HANDLE.lock().unwrap();
+    let mut handle_lock = SERVER_HANDLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(handle) = handle_lock.take() {
         let _ = handle.shutdown();
         let _ = handle.join();
@@ -121,7 +125,9 @@ pub unsafe extern "C" fn Java_com_stremio_mobile_server_JniStreamingServerContro
     _class: JClass,
 ) -> jstring {
     env.with_env(|env| -> jni::errors::Result<jstring> {
-        let handle_lock = SERVER_HANDLE.lock().unwrap();
+        let handle_lock = SERVER_HANDLE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(handle) = handle_lock.as_ref() {
             let bound_addr = handle.bound_http_addr();
             let url = format!("http://{}", bound_addr);

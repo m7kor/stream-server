@@ -172,29 +172,46 @@ fn asset_name() -> Result<&'static str> {
     })
 }
 
+const MAX_YTDLP_CHECKSUM_BYTES: usize = 1024 * 1024;
+const MAX_YTDLP_BINARY_BYTES: usize = 256 * 1024 * 1024;
+
 async fn download(target: &Path) -> Result<()> {
     let asset = asset_name()?;
     let url = format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}");
     let sums_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .context("could not build yt-dlp download client")?;
 
     info!(%url, "downloading yt-dlp");
-    let sums_body = reqwest::get(sums_url)
+    let sums_response = client
+        .get(sums_url)
+        .send()
         .await
         .with_context(|| format!("could not fetch checksums from {sums_url}"))?
         .error_for_status()
-        .with_context(|| format!("unexpected checksum response from {sums_url}"))?
-        .text()
-        .await
-        .context("could not read yt-dlp SHA2-256SUMS")?;
+        .with_context(|| format!("unexpected checksum response from {sums_url}"))?;
+    let sums_bytes =
+        crate::net_security::read_body_limited(sums_response, MAX_YTDLP_CHECKSUM_BYTES)
+            .await
+            .map_err(|err| anyhow::anyhow!(err.message))?;
+    let sums_body = String::from_utf8_lossy(&sums_bytes);
     let expected_sha256 = crate::net_security::parse_sha256sums(&sums_body, asset)
         .ok_or_else(|| anyhow!("missing SHA-256 entry for {asset} in SHA2-256SUMS"))?;
 
-    let response = reqwest::get(&url)
+    let response = client
+        .get(&url)
+        .send()
         .await
         .with_context(|| format!("could not reach {url}"))?
         .error_for_status()
         .with_context(|| format!("unexpected response from {url}"))?;
-    let bytes = response.bytes().await.context("could not read yt-dlp")?;
+    let bytes = crate::net_security::read_body_limited(response, MAX_YTDLP_BINARY_BYTES)
+        .await
+        .map_err(|err| anyhow::anyhow!(err.message))
+        .context("could not read yt-dlp")?;
 
     if !crate::net_security::verify_bytes_sha256(&bytes, &expected_sha256) {
         return Err(anyhow!(
@@ -208,7 +225,7 @@ async fn download(target: &Path) -> Result<()> {
 
     // Written beside the target and renamed so a download interrupted halfway
     // can never leave a truncated executable behind.
-    let staging = target.with_extension("partial");
+    let staging = target.with_extension(format!("partial-{}", uuid::Uuid::new_v4()));
     std::fs::write(&staging, &bytes)
         .with_context(|| format!("could not write {}", staging.display()))?;
 
@@ -218,8 +235,10 @@ async fn download(target: &Path) -> Result<()> {
         std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;
     }
 
-    std::fs::rename(&staging, target)
-        .with_context(|| format!("could not install {}", target.display()))?;
+    if let Err(error) = std::fs::rename(&staging, target) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error).with_context(|| format!("could not install {}", target.display()));
+    }
 
     info!(path = %target.display(), bytes = bytes.len(), "yt-dlp installed");
     Ok(())

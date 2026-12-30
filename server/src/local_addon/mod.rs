@@ -47,25 +47,78 @@ async fn handle_catalog_extra(
     _handle_catalog(state, type_, id, Some(extra))
 }
 
+fn catalog_id_for_type(type_: &str) -> Option<&'static str> {
+    match type_ {
+        "movie" => Some("local_movies"),
+        "series" => Some("local_series"),
+        _ => None,
+    }
+}
+
+fn parse_catalog_extra(extra: Option<&str>) -> (usize, Option<String>) {
+    let mut skip = 0usize;
+    let mut search: Option<String> = None;
+    if let Some(extra) = extra {
+        for pair in extra.split('&') {
+            let Some((key, value)) = pair.split_once('=') else {
+                continue;
+            };
+            let value = urlencoding::decode(value)
+                .map(|decoded| decoded.into_owned())
+                .unwrap_or_else(|_| value.to_owned());
+            match key {
+                "skip" => {
+                    skip = value.parse::<usize>().unwrap_or(0).min(10_000);
+                }
+                "search" => {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        search = Some(trimmed.to_ascii_lowercase());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (skip, search)
+}
+
 fn _handle_catalog(
     State(state): State<AppState>,
     type_: String,
-    _id: String,
-    _extra: Option<String>,
+    id: String,
+    extra: Option<String>,
 ) -> Json<Value> {
-    // Simple catalog: Return everything matching the type
-    let items = state.local_index.items.read().unwrap();
-    let metas: Vec<Value> = items
+    if catalog_id_for_type(&type_) != Some(id.as_str()) && id != "local" {
+        return Json(json!({ "metas": [] }));
+    }
+    let (skip, search) = parse_catalog_extra(extra.as_deref());
+    let items = state
+        .local_index
+        .items
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut metas: Vec<Value> = items
         .values()
         .flatten()
         .filter(|item| item.metadata.type_ == type_)
+        .filter(|item| match &search {
+            Some(search) => item
+                .metadata
+                .name
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .contains(search),
+            None => true,
+        })
         // De-duplicate by IMDB ID
         .fold(std::collections::HashMap::new(), |mut acc, item| {
             let key = item.imdb_id.clone().unwrap_or_else(|| item.path.clone());
             acc.entry(key).or_insert(item);
             acc
         })
-        .values()
+        .into_values()
         .map(|item| {
             json!({
                 "id": item.id.clone(),
@@ -76,6 +129,14 @@ fn _handle_catalog(
             })
         })
         .collect();
+    metas.sort_by(|left, right| {
+        left.get("id")
+            .and_then(Value::as_str)
+            .cmp(&right.get("id").and_then(Value::as_str))
+    });
+    if skip > 0 {
+        metas = metas.into_iter().skip(skip).collect();
+    }
 
     Json(json!({ "metas": metas }))
 }
@@ -87,8 +148,11 @@ async fn handle_meta(
     let id = id_ext.strip_suffix(".json").unwrap_or(&id_ext).to_string();
 
     // Handle bt: prefix - query engine directly
-    if id.starts_with("bt:") {
-        let info_hash = id.strip_prefix("bt:").unwrap_or(&id).to_lowercase();
+    if let Some(raw_hash) = id.strip_prefix("bt:") {
+        let info_hash = raw_hash.to_lowercase();
+        if !crate::net_security::is_valid_info_hash(&info_hash) {
+            return Json(json!({ "meta": null }));
+        }
         if let Some(engine) = state.stream_engine().get_engine(&info_hash).await {
             let stats = engine.get_statistics().await;
             let videos: Vec<Value> = stats
@@ -123,7 +187,11 @@ async fn handle_meta(
     }
 
     // Handle local: prefix - use local index
-    let items_map = state.local_index.items.read().unwrap();
+    let items_map = state
+        .local_index
+        .items
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(items) = items_map.get(&id)
         && let Some(first) = items.first()
     {
@@ -163,6 +231,9 @@ async fn handle_stream(
     // Handle bt: prefix - query engine directly
     if parts[0] == "bt" {
         let info_hash = parts[1].to_lowercase();
+        if !crate::net_security::is_valid_info_hash(&info_hash) {
+            return Json(json!({ "streams": [] }));
+        }
         let file_idx: usize = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
 
         if let Some(engine) = state.stream_engine().get_engine(&info_hash).await {
@@ -189,7 +260,11 @@ async fn handle_stream(
     // Handle local: prefix - use local index
     let base_id = format!("{}:{}", parts[0], parts[1]); // local:ttXXXX
 
-    let items_map = state.local_index.items.read().unwrap();
+    let items_map = state
+        .local_index
+        .items
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(items) = items_map.get(&base_id) {
         // Filter by S:E if present
         let target_season = parts.get(2).and_then(|s| s.parse::<i32>().ok());
@@ -224,29 +299,28 @@ async fn handle_stream(
                 }));
             } else {
                 // Check for archive path
-                if item.path.starts_with("archive:") {
-                    // path format: archive:{abs_path}|{internal_path}
-                    let content = item.path.strip_prefix("archive:").unwrap_or(&item.path);
-                    if let Some((archive_path, internal_path)) = content.split_once('|') {
-                        // Use /zip/stream generic endpoint (works for all supported types via factory)
-                        let url = format!(
-                            "{}/zip/stream?archive={}&file={}",
-                            state.base_url,
-                            urlencoding::encode(archive_path),
-                            urlencoding::encode(internal_path)
-                        );
+                if let Some(content) = item.path.strip_prefix("archive:")
+                    && let Some((archive_key, internal_path)) = content.split_once('|')
+                {
+                    // Use the /zip/stream query endpoint with the registered
+                    // local archive key (the only key format stream_file accepts).
+                    let url = format!(
+                        "{}/zip/stream?key={}&file={}",
+                        state.base_url,
+                        urlencoding::encode(&format!("local:{archive_key}")),
+                        urlencoding::encode(internal_path)
+                    );
 
-                        return Json(json!({
-                            "streams": [{
-                                "title": item.metadata.name.clone().unwrap_or("Archive File".to_string()),
-                                "url": url,
-                                "behaviorHints": {
-                                    "notWebReady": false, // It IS web ready via our HTTP proxy
-                                    "bingeGroup": format!("archive:{}", archive_path)
-                                }
-                            }]
-                        }));
-                    }
+                    return Json(json!({
+                        "streams": [{
+                            "title": item.metadata.name.clone().unwrap_or("Archive File".to_string()),
+                            "url": url,
+                            "behaviorHints": {
+                                "notWebReady": false, // It IS web ready via our HTTP proxy
+                                "bingeGroup": format!("archive:{}", archive_key)
+                            }
+                        }]
+                    }));
                 }
 
                 // Local File Stream

@@ -213,6 +213,17 @@ pub fn is_allowed_http_scheme(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
 }
 
+/// Formats a URL for logs without leaking query strings (signed URLs, tokens),
+/// fragments or embedded credentials.
+pub fn redacted_url_for_log(url: &Url) -> String {
+    let mut clean = url.clone();
+    clean.set_query(None);
+    clean.set_fragment(None);
+    let _ = clean.set_username("");
+    let _ = clean.set_password(None);
+    clean.to_string()
+}
+
 pub fn is_allowed_ftp_scheme(url: &Url) -> bool {
     matches!(url.scheme(), "ftp" | "ftps")
 }
@@ -463,6 +474,7 @@ pub fn verify_bytes_sha256(bytes: &[u8], expected_hex: &str) -> bool {
 pub struct ChildStdoutReader {
     _child: tokio::process::Child,
     stdout: tokio::process::ChildStdout,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl ChildStdoutReader {
@@ -470,7 +482,14 @@ impl ChildStdoutReader {
         Self {
             _child: child,
             stdout,
+            _permit: None,
         }
+    }
+
+    /// Keeps a concurrency permit alive for as long as the child stream lives.
+    pub fn with_permit(mut self, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        self._permit = Some(permit);
+        self
     }
 }
 

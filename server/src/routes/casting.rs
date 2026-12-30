@@ -70,9 +70,24 @@ pub async fn transcode(
             Err(err) => return (err.status, err.message).into_response(),
         };
     let offset = params.time.unwrap_or(0.0);
+    if !offset.is_finite() || offset < 0.0 || offset > 30.0 * 24.0 * 3600.0 {
+        return (StatusCode::BAD_REQUEST, "Invalid transcode start time").into_response();
+    }
     let is_fmp4 = params.fmp4.is_some();
 
+    static TRANSCODE_SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let slots = TRANSCODE_SLOTS.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+    let Ok(permit) = slots.clone().try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many concurrent transcode sessions",
+        )
+            .into_response();
+    };
+
     let mut args = vec![
+        "-nostdin".to_string(),
         "-protocol_whitelist".to_string(),
         "http,https,tcp,tls,crypto".to_string(),
         "-copyts".to_string(),
@@ -112,7 +127,7 @@ pub async fn transcode(
 
     args.push("pipe:1".to_string());
 
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(crate::ffmpeg_setup::ffmpeg_binary());
     cmd.kill_on_drop(true)
         .args(&args)
         .stdout(Stdio::piped())
@@ -136,7 +151,8 @@ pub async fn transcode(
         )
             .into_response();
     };
-    let stream = ReaderStream::new(net_security::ChildStdoutReader::new(child, stdout));
+    let stream =
+        ReaderStream::new(net_security::ChildStdoutReader::new(child, stdout).with_permit(permit));
 
     let content_type = if is_fmp4 {
         "video/mp4"

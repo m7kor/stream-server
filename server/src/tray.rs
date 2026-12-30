@@ -426,7 +426,7 @@ impl settings_gui::ServerConnector for DirectConnector {
 pub fn open_settings_gui(_server_url: &str) -> anyhow::Result<()> {
     let state = crate::GLOBAL_STATE
         .read()
-        .unwrap()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
         .ok_or_else(|| anyhow::anyhow!("Server state is not initialized"))?;
 

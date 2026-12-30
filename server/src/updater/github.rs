@@ -31,14 +31,37 @@ pub struct GitHubAsset {
     pub size: u64,
 }
 
+const MAX_RELEASES_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 pub async fn fetch_releases(client: &reqwest::Client) -> Result<Vec<GitHubRelease>, UpdateError> {
-    let releases = client
+    use futures_util::StreamExt;
+    let response = client
         .get("https://api.github.com/repos/m7kor/stream-server/releases")
         .send()
         .await?
-        .error_for_status()?
-        .json::<Vec<GitHubRelease>>()
-        .await?;
+        .error_for_status()?;
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_RELEASES_BODY_BYTES as u64)
+    {
+        return Err(UpdateError::invalid_release(
+            "GitHub releases response exceeds maximum size",
+        ));
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if body.len().saturating_add(chunk.len()) > MAX_RELEASES_BODY_BYTES {
+            return Err(UpdateError::invalid_release(
+                "GitHub releases response exceeds maximum size",
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let releases = serde_json::from_slice::<Vec<GitHubRelease>>(&body).map_err(|error| {
+        UpdateError::invalid_release(format!("invalid GitHub releases payload: {error}"))
+    })?;
     Ok(releases)
 }
 
@@ -108,6 +131,17 @@ pub fn make_client() -> Result<reqwest::Client, UpdateError> {
             "stream-server-updater/{}",
             env!("CARGO_PKG_VERSION")
         ))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.stop()
+            } else if attempt.url().scheme() != "https" {
+                attempt.error("refusing non-HTTPS update redirect")
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .map_err(UpdateError::from)
 }

@@ -802,10 +802,7 @@ pub async fn hls_destroy(State(state): State<AppState>, Path(id): Path<String>) 
 
 pub async fn hls_burn(Path(id): Path<String>) -> Response {
     tracing::warn!(id = %id, "hls subtitle burn-in is not implemented");
-    Response::builder()
-        .status(StatusCode::NO_CONTENT)
-        .body(Body::empty())
-        .unwrap()
+    StatusCode::NO_CONTENT.into_response()
 }
 
 pub async fn hls_v2_resource(

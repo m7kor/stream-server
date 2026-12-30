@@ -31,6 +31,12 @@ pub const DEFAULT_HTTPS_PORT: u16 = 12470;
 pub static GLOBAL_STATE: once_cell::sync::Lazy<std::sync::RwLock<Option<AppState>>> =
     once_cell::sync::Lazy::new(|| std::sync::RwLock::new(None));
 
+/// Security configuration that was actually used to start the server. In-process
+/// routers built via [`build_router`] must enforce the same token as the live
+/// HTTP server instead of re-reading the environment and silently dropping it.
+static ACTIVE_SECURITY: once_cell::sync::Lazy<std::sync::RwLock<Option<SecurityConfig>>> =
+    once_cell::sync::Lazy::new(|| std::sync::RwLock::new(None));
+
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub mod tray;
 
@@ -639,6 +645,9 @@ async fn run_inner(
     }
 
     let security = SecurityConfig::from_server_config(&cfg);
+    if let Ok(mut guard) = ACTIVE_SECURITY.write() {
+        *guard = Some(security.clone());
+    }
     let app = build_router_with_security(state, security);
 
     tracing::info!("listening on {}", bound_http_addr);
@@ -784,7 +793,12 @@ fn connectable_addr(addr: SocketAddr) -> SocketAddr {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    build_router_with_security(state, SecurityConfig::from_env())
+    let security = ACTIVE_SECURITY
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .unwrap_or_else(SecurityConfig::from_env);
+    build_router_with_security(state, security)
 }
 
 #[derive(Clone, Debug)]
@@ -1060,6 +1074,34 @@ fn is_allowed_origin(origin: &HeaderValue) -> bool {
     matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(is_loopback_host)
 }
 
+/// Browser requests must be same-origin with the server (or come from the
+/// `stremio` scheme). Allowing arbitrary loopback ports let any local web page
+/// issue credentialed requests to the server (CSRF).
+fn is_allowed_origin_for_host(origin: &HeaderValue, host: Option<&str>) -> bool {
+    let Ok(raw) = origin.to_str() else {
+        return false;
+    };
+    let Ok(origin_url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if origin_url.scheme() == "stremio" {
+        return true;
+    }
+    if !matches!(origin_url.scheme(), "http" | "https")
+        || !origin_url.host_str().is_some_and(is_loopback_host)
+    {
+        return false;
+    }
+    let Some(host) = host else {
+        return false;
+    };
+    let candidate = format!("{}://{}", origin_url.scheme(), host);
+    let Ok(candidate_url) = url::Url::parse(&candidate) else {
+        return false;
+    };
+    candidate_url.origin() == origin_url.origin()
+}
+
 fn is_sensitive_control_path(path: &str) -> bool {
     path == "/settings"
         || path == "/removeAll"
@@ -1078,14 +1120,29 @@ fn is_sensitive_control_path(path: &str) -> bool {
         || path.starts_with("/cache")
         || path.starts_with("/proxy")
         || path.starts_with("/ftp")
-        || path.starts_with("/casting/transcode")
-        || path.starts_with("/casting/convert")
+        || path.starts_with("/casting")
         || path.starts_with("/zip")
         || path.starts_with("/rar")
         || path.starts_with("/7zip")
         || path.starts_with("/tar")
         || path.starts_with("/tgz")
         || path.starts_with("/nzb")
+        || path == "/list"
+        || path == "/stats.json"
+        || path == "/network-info"
+        || path == "/device-info"
+        || path == "/hwaccel-profiler"
+        || path.starts_with("/opensubHash")
+        || path.starts_with("/subtitlesTracks")
+        || path.starts_with("/local-addon")
+        || path.starts_with("/samples")
+        || path.starts_with("/subtitles")
+        || path.ends_with("/downloader")
+        || path.contains("/downloader/")
+        || path.ends_with("/subtitles.vtt")
+        || path.ends_with("/subtitles.srt")
+        || path.ends_with("/subtitles.ass")
+        || path.ends_with("/subtitles.ssa")
         || path.ends_with("/create")
         || path.ends_with("/remove")
 }
@@ -1094,7 +1151,9 @@ fn is_cross_site_fetch(req: &Request) -> bool {
     req.headers()
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
+        .is_some_and(|v| {
+            v.eq_ignore_ascii_case("cross-site") || v.eq_ignore_ascii_case("same-site")
+        })
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1160,15 +1219,34 @@ async fn local_security_guard(
         }
     }
 
-    // 3. Reject cross-origin browser requests and cross-site Fetch metadata
-    //    (blocks `<img src=...>` CSRF triggers against GET endpoints).
+    // 3. Reject cross-origin browser requests and cross-site/same-site Fetch
+    //    metadata (blocks CSRF against GET endpoints from other local ports).
+    let host_header = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
     if let Some(origin) = req.headers().get(header::ORIGIN)
-        && !is_allowed_origin(origin)
+        && !is_allowed_origin_for_host(origin, host_header)
     {
         return (StatusCode::FORBIDDEN, "Forbidden origin").into_response();
     }
     if is_cross_site_fetch(&req) {
         return (StatusCode::FORBIDDEN, "Cross-site request blocked").into_response();
+    }
+    // Top-level browser navigations to state-changing control endpoints are
+    // never legitimate and can be triggered without CORS (e.g. <img>/link).
+    if is_sensitive_control_path(path)
+        && req
+            .headers()
+            .get("sec-fetch-mode")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("navigate"))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "Navigation to control endpoint blocked",
+        )
+            .into_response();
     }
 
     // 4. Token enforcement:
@@ -1249,9 +1327,29 @@ mod security_tests {
         assert!(is_sensitive_control_path("/nzb/create"));
         assert!(is_sensitive_control_path("/diagnostics/logs"));
         assert!(!is_sensitive_control_path("/abc123/0"));
-        assert!(!is_sensitive_control_path("/subtitles.vtt"));
-        assert!(!is_sensitive_control_path("/subtitles.ass"));
-        assert!(!is_sensitive_control_path("/subtitles.srt"));
+        assert!(is_sensitive_control_path("/subtitles.vtt"));
+        assert!(is_sensitive_control_path("/abc123/subtitles.ass"));
+        assert!(is_sensitive_control_path("/device-info"));
+        assert!(is_sensitive_control_path("/local-addon/catalog/x.json"));
+        assert!(is_sensitive_control_path("/casting/transcode"));
+        assert!(is_sensitive_control_path("/abc/downloader/create"));
+        assert!(is_sensitive_control_path("/stats.json"));
+        assert!(!is_sensitive_control_path("/heartbeat"));
+    }
+
+    #[test]
+    fn same_origin_origin_check_blocks_cross_port_loopback() {
+        let same = HeaderValue::from_static("http://127.0.0.1:11470");
+        assert!(is_allowed_origin_for_host(&same, Some("127.0.0.1:11470")));
+        assert!(!is_allowed_origin_for_host(&same, Some("127.0.0.1:8080")));
+        let other_port = HeaderValue::from_static("http://localhost:8080");
+        assert!(!is_allowed_origin_for_host(
+            &other_port,
+            Some("127.0.0.1:11470")
+        ));
+        assert!(!is_allowed_origin_for_host(&same, None));
+        let stremio = HeaderValue::from_static("stremio://app");
+        assert!(is_allowed_origin_for_host(&stremio, None));
     }
 
     #[tokio::test]

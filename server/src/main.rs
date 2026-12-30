@@ -101,7 +101,9 @@ mod app {
                 }
 
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
-                *server_control_clone.lock().unwrap() = Some(tx);
+                *server_control_clone
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tx);
 
                 let mut cfg = stream_server::ServerConfig::binary_default();
                 cfg.use_tui = use_tui;
@@ -127,7 +129,9 @@ mod app {
                     }
                 }
 
-                *server_control_clone.lock().unwrap() = None;
+                *server_control_clone
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             }
         });
 
@@ -176,7 +180,10 @@ mod app {
                     }
                     stream_server::tray::UserEvent::Restart => {
                         tracing::info!("Restart requested from tray");
-                        let tx = server_control.lock().unwrap().take();
+                        let tx = server_control
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
                         if let Some(tx) = tx {
                             let _ = tx.blocking_send(());
                         }
@@ -200,7 +207,10 @@ mod app {
                     stream_server::tray::UserEvent::Quit => {
                         keep_running.store(false, Ordering::Relaxed);
                         tracing::info!("Quit requested from tray");
-                        let tx = server_control.lock().unwrap().take();
+                        let tx = server_control
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
                         if let Some(tx) = tx {
                             let _ = tx.blocking_send(());
                         }

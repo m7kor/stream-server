@@ -58,12 +58,30 @@ versions before the consolidation have no tagged releases.
   `crossbeam-epoch` 0.9.21, `ctutils` 0.4.9, `cxx`/`cxx-build`/`cxx-gen` 1.0.206,
   `event-listener` 5.4.2, `lru` 0.18.5, `pulldown-cmark` 0.13.6, `quinn-udp`
   0.5.16, `rustix` 1.1.7, `tokio` 1.54.2, `webbrowser` 1.2.9,
-  `webpki-root-certs` 1.0.12, `zbus` 5.19.3. The only remaining advisory is
-  `RUSTSEC-2026-0293` (`ringbuf` 0.4.8 required by `librqbit-utp` 0.7.0, the
-  latest release; only reachable through the optional `librqbit` backend, not
-  the default `libtorrent` build). Tracker-list fetching is now bounded by
-  time/response size and rejects non-HTTP schemes; `SystemTime` before the Unix
-  epoch no longer panics.
+  `webpki-root-certs` 1.0.12, `zbus` 5.19.3. Tracker-list fetching is now
+  bounded by time/response size and rejects non-HTTP schemes; `SystemTime`
+  before the Unix epoch no longer panics.
+- Casting/transcoding media URLs are pinned to validated IP addresses through a
+  loopback `PinnedHttpProxy` passed to FFmpeg as `-http_proxy` (HTTPS uses
+  CONNECT with the original hostname; HTTP requests are rewritten to
+  origin-form); FTP/FTPS curl commands use `--resolve` with the validated
+  addresses, and `ftps` defaults to port 990. This closes the DNS-rebinding
+  TOCTOU window between validation and external-tool connection.
+- Remote archive downloads stored in extension-less temp files now work:
+  archive format is detected from magic bytes (ZIP/RAR/7Z/gzip/tar) with path
+  extension fallback, fixing `/zip|rar|7z|tar|tgz/create` from HTTP URLs.
+- Added an end-to-end integration test with a mock upstream covering settings,
+  allowlist, HLS proxy rewrite + segment fetch, SRT→VTT subtitle proxy and
+  remote ZIP archive create/stream over real TCP.
+- `cargo audit`: `RUSTSEC-2026-0293` resolved by vendoring `ringbuf` 0.4.9 with
+  the upstream panic-safety fix backported (`vendor/ringbuf`, patched via
+  `[patch.crates-io]`; satisfies `librqbit-utp` 0.7.0's `^0.4` requirement).
+  Result is now **0 vulnerabilities**; autocxx/autocxx-build upgraded to 0.32
+  (removing atty/humantime build-time advisories) and the tray `image`
+  dependency now enables only PNG. Remaining 12 advisories are unmaintained /
+  upstream-blocked transitive crates (`glib` 0.18 via gtk3/tray, `chrono`,
+  `paste`, `pin-utils`, `rustybuzz`, `ttf-parser`, `zbus_names`, `zvariant`,
+  `bincode`, `proc-macro-error`, `crypto-hash`).
 - Restored the `librqbit` engine feature: `enginefs` default features no longer
   leak `libtorrent` into `server --no-default-features`, and the librqbit
   backend now implements the server-facing constructors and no-op compatibility

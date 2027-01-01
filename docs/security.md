@@ -97,6 +97,14 @@ must be invalidated when `state_generation()` changes (see
 - Subtitle reads and archive/ZIP/7Z/TAR extraction enforce size caps; archive
   paths are validated against traversal, and local archives are addressed by
   opaque scanner-issued keys instead of client-supplied filesystem paths.
+- External media tools cannot re-resolve hostnames to private addresses:
+  - Casting/transcoding passes `-http_proxy` pointing at a single-upstream
+    loopback `PinnedHttpProxy` that connects only to the socket addresses
+    validated by `validate_media_input_url` (plain HTTP requests are rewritten
+    to origin-form and CONNECT is restricted to the validated host/port; TLS
+    stays end-to-end with the original hostname).
+  - FTP/FTPS streaming passes the validated addresses to curl via `--resolve`
+    (IP-literal URLs skip DNS entirely).
 
 ## Subprocesses
 

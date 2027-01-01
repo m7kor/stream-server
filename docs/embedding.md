@@ -55,6 +55,7 @@ let cfg = stream_server::ServerConfig {
 | `public_base_url` | `None` | base URL reported by `/` and logs |
 | `config_dir` | OS config dir + `stremio-server` | `settings.json`, `logs/`, `localFiles/` |
 | `cache_dir` | OS cache dir + `stremio-server` | torrent/stream download cache and archive extraction cache |
+| `ffmpeg_dir` | `None` | directory with `ffmpeg`/`ffprobe` (`.exe` on Windows) applied to server probes, HLS transcoding and subtitle extraction; when unset they come from `PATH` |
 | `auth_token` | `None` | pass a per-run random token; see below |
 | `allow_lan` | `false` | requires `auth_token` |
 | `enable_cache_cleaner` | `true` | evicts unprotected cache files beyond `cacheSize` |
@@ -144,6 +145,10 @@ Contract and caveats:
   (`127.0.0.1:11470` or the real `handle.http_addr()`); the guard still applies
   token checks, Host validation, Origin validation and cross-site Fetch
   metadata checks exactly as for TCP requests.
+- In-process requests have no socket peer. The local-only diagnostics routes
+  (`/diagnostics/*`) and update routes (`/update/*`) treat a missing peer as
+  loopback, so they work through `build_router()` once the token guard has
+  accepted the request. Do not expose the router without that guard.
 - Prefer in-process dispatch for control traffic (settings, logs, changelog,
   diagnostics export) to avoid loopback HTTP overhead and port conflicts; keep
   the TCP listener for players, browsers and external tools.
@@ -190,6 +195,9 @@ Contract and caveats:
   timeout; extracted entry cap 8 GiB; path traversal rejected; local archives
   are only streamable through scanner-registered opaque keys.
 - Subtitles: text subtitle reads are size-capped; `ASS`/`SSA` are supported.
+- Transcoding: HLS segment transcodes are bounded to 12 concurrent FFmpeg
+  processes; requests queue up to 30 seconds and then receive `503`. Casting
+  and FTP streams are capped at 4 concurrent children each.
 
 ## Migrating a vendored copy
 

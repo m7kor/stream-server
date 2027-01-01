@@ -27,6 +27,43 @@ versions before the consolidation have no tagged releases.
 
 ### Fixed / hardened
 
+- In-process router dispatch no longer fails on `/diagnostics/*` or
+  `/update/*`: those handlers use an optional peer extractor and treat
+  in-process dispatch (already past the token/origin guard) as loopback.
+- NNTP article retrieval is binary-safe (`read_until` with bounded lines) so
+  non-UTF-8 yEnc payloads are no longer corrupted/rejected; the connection pool
+  now times out instead of hanging forever, replaces failed connections, and
+  rejects NZB sessions with no servers; yEnc `=yend` is only recognized at a
+  line start; NZB filename lookup prefers exact matches.
+- Archive playback from inside torrents now passes the actual file extension
+  to the ZIP/7Z stream reader instead of the full internal path, and keeps an
+  EngineFS stream-lifecycle guard alive for the reader so idle cleanup cannot
+  evict/pause the torrent mid-playback.
+- Proxy playlist rewriting no longer embeds `Authorization`/`Cookie` custom
+  headers into rewritten segment URLs (they are still sent on the initial
+  fetch); HLS routes validate info hashes before loading engines.
+- Enginefs uses the same configured FFmpeg/FFprobe binaries as the server
+  (`ServerConfig::ffmpeg_dir` / managed install directory), fixing HLS
+  transcoding and embedded subtitle extraction when FFmpeg is auto-installed or
+  not on `PATH`.
+- Replacing a stale `yt-dlp` download works on Windows (old binary moved aside
+  with rollback) and is covered by a test.
+- Archive extraction readers receive an error when the writer is dropped
+  without finishing instead of waiting forever.
+- HLS segment transcodes are bounded by a global 12-slot semaphore; HTTPS
+  certificate fetch has timeouts and writes the private key with mode `0600` on
+  Unix; tracker settings reads no longer panic on current-thread runtimes;
+  update staging validates checksum/signature asset names before path joins.
+- Dependency security updates from `cargo audit`: `anyhow` 1.0.106,
+  `crossbeam-epoch` 0.9.21, `ctutils` 0.4.9, `cxx`/`cxx-build`/`cxx-gen` 1.0.206,
+  `event-listener` 5.4.2, `lru` 0.18.5, `pulldown-cmark` 0.13.6, `quinn-udp`
+  0.5.16, `rustix` 1.1.7, `tokio` 1.54.2, `webbrowser` 1.2.9,
+  `webpki-root-certs` 1.0.12, `zbus` 5.19.3. The only remaining advisory is
+  `RUSTSEC-2026-0293` (`ringbuf` 0.4.8 required by `librqbit-utp` 0.7.0, the
+  latest release; only reachable through the optional `librqbit` backend, not
+  the default `libtorrent` build). Tracker-list fetching is now bounded by
+  time/response size and rejects non-HTTP schemes; `SystemTime` before the Unix
+  epoch no longer panics.
 - Restored the `librqbit` engine feature: `enginefs` default features no longer
   leak `libtorrent` into `server --no-default-features`, and the librqbit
   backend now implements the server-facing constructors and no-op compatibility

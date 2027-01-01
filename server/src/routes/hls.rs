@@ -1,3 +1,4 @@
+use crate::peer::OptionalPeer;
 use crate::routes::compat;
 use crate::state::AppState;
 use axum::{
@@ -8,8 +9,31 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use enginefs::backend::TorrentHandle;
+use futures_util::Stream;
 use serde::Deserialize;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use tokio_util::io::ReaderStream;
+
+/// Holds a transcoding slot for as long as the response body (and therefore the
+/// FFmpeg child) is alive. Without this, a player or local caller could spawn
+/// an unbounded number of FFmpeg encoders and exhaust CPU/RAM.
+struct TranscodeSlotStream<S> {
+    inner: S,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl<S: Stream + Unpin> Stream for TranscodeSlotStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
 
 #[derive(Deserialize)]
 pub struct ProbeQuery {
@@ -212,6 +236,10 @@ pub async fn get_master_playlist(
     _headers: axum::http::HeaderMap,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> Response {
+    let info_hash = info_hash.to_ascii_lowercase();
+    if !crate::net_security::is_valid_info_hash(&info_hash) {
+        return (StatusCode::BAD_REQUEST, "Invalid info hash").into_response();
+    }
     let request_start = std::time::Instant::now();
     let engine = match state.stream_engine().get_or_add_engine(&info_hash).await {
         Ok(e) => e,
@@ -364,6 +392,10 @@ async fn get_stream_playlist(
     playlist_name: String,
     raw_query: Option<String>,
 ) -> Response {
+    let info_hash = info_hash.to_ascii_lowercase();
+    if !crate::net_security::is_valid_info_hash(&info_hash) {
+        return (StatusCode::BAD_REQUEST, "Invalid info hash").into_response();
+    }
     let engine = match state.stream_engine().get_or_add_engine(&info_hash).await {
         Ok(e) => e,
         Err(e) => {
@@ -442,6 +474,10 @@ async fn get_segment(
     segment: String,
     _raw_query: Option<String>,
 ) -> Response {
+    let info_hash = info_hash.to_ascii_lowercase();
+    if !crate::net_security::is_valid_info_hash(&info_hash) {
+        return (StatusCode::BAD_REQUEST, "Invalid info hash").into_response();
+    }
     let request_start = std::time::Instant::now();
     let engine = match state.stream_engine().get_or_add_engine(&info_hash).await {
         Ok(e) => e,
@@ -513,6 +549,31 @@ async fn get_segment(
     let (start, duration) = match segments.get(seg_index) {
         Some(&s) => s,
         None => return (StatusCode::NOT_FOUND, "Segment out of bounds").into_response(),
+    };
+
+    static HLS_TRANSCODE_SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    const MAX_CONCURRENT_HLS_TRANSCODES: usize = 12;
+    let slots = HLS_TRANSCODE_SLOTS.get_or_init(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HLS_TRANSCODES))
+    });
+    let permit = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        slots.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Transcoding queue closed").into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Too many concurrent HLS transcode requests",
+            )
+                .into_response();
+        }
     };
 
     // Get transcode_profile from settings and probe available hardware accelerators
@@ -637,7 +698,10 @@ async fn get_segment(
         None => return (StatusCode::INTERNAL_SERVER_ERROR, "No stdout").into_response(),
     };
 
-    let stream = ReaderStream::new(stdout);
+    let stream = TranscodeSlotStream {
+        inner: ReaderStream::new(stdout),
+        _permit: permit,
+    };
     let body = Body::from_stream(stream);
 
     tracing::info!(
@@ -666,6 +730,10 @@ pub async fn get_probe(
     State(state): State<AppState>,
     Path((info_hash, file_idx)): Path<(String, usize)>,
 ) -> Response {
+    let info_hash = info_hash.to_ascii_lowercase();
+    if !crate::net_security::is_valid_info_hash(&info_hash) {
+        return (StatusCode::BAD_REQUEST, "Invalid info hash").into_response();
+    }
     let engine = match state.stream_engine().get_engine(&info_hash).await {
         Some(e) => e,
         None => return (StatusCode::NOT_FOUND, "Engine not found").into_response(),
@@ -852,7 +920,7 @@ pub async fn legacy_hls_resource(
     State(state): State<AppState>,
     method: axum::http::Method,
     uri: axum::http::Uri,
-    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    peer: OptionalPeer,
     Path((first, second, resource)): Path<(String, String, String)>,
     headers: axum::http::HeaderMap,
     raw_query: axum::extract::RawQuery,
@@ -861,7 +929,7 @@ pub async fn legacy_hls_resource(
         crate::diagnostics::logging::log_unhandled(
             "matched legacy HLS resource wildcard but not a valid info-hash/idx pair (404)",
             StatusCode::NOT_FOUND.as_u16(),
-            Some(peer),
+            peer.0,
             &method,
             &uri,
             None,
@@ -931,7 +999,7 @@ pub async fn legacy_hls_resource(
             crate::diagnostics::logging::log_unhandled(
                 "legacy HLS resource resolved torrent but resource is unknown (404)",
                 StatusCode::NOT_FOUND.as_u16(),
-                Some(peer),
+                peer.0,
                 &method,
                 &uri,
                 None,
@@ -946,7 +1014,7 @@ pub async fn legacy_hls_segment(
     State(state): State<AppState>,
     method: axum::http::Method,
     uri: axum::http::Uri,
-    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    peer: OptionalPeer,
     headers: axum::http::HeaderMap,
     Path((first, second, variant, seg)): Path<(String, String, String, String)>,
     raw_query: axum::extract::RawQuery,
@@ -955,7 +1023,7 @@ pub async fn legacy_hls_segment(
         crate::diagnostics::logging::log_unhandled(
             "matched legacy HLS segment wildcard but not a valid info-hash/idx pair (404)",
             StatusCode::NOT_FOUND.as_u16(),
-            Some(peer),
+            peer.0,
             &method,
             &uri,
             None,

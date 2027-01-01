@@ -159,8 +159,11 @@ fn decode_yenc(input: &[u8]) -> anyhow::Result<Vec<u8>> {
     while i < input.len() {
         let b = input[i];
 
-        // Check for end
-        if b == b'=' && input[i..].starts_with(b"=yend") {
+        // Check for end marker (only valid at the start of a line)
+        if b == b'='
+            && (i == data_start || input[i - 1] == b'\n')
+            && input[i..].starts_with(b"=yend")
+        {
             break;
         }
 
@@ -182,4 +185,28 @@ fn decode_yenc(input: &[u8]) -> anyhow::Result<Vec<u8>> {
     }
 
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_yenc;
+
+    #[test]
+    fn decodes_binary_payloads_including_escaped_bytes() {
+        let payload: Vec<u8> = (0u8..=255).collect();
+        let mut encoded = b"=ybegin line=128 size=256 name=test.bin\r\n".to_vec();
+        for &byte in &payload {
+            let encoded_byte = byte.wrapping_add(42);
+            if matches!(encoded_byte, 0 | b'\n' | b'\r' | b'=') {
+                encoded.push(b'=');
+                encoded.push(encoded_byte.wrapping_add(64));
+            } else {
+                encoded.push(encoded_byte);
+            }
+        }
+        encoded.extend_from_slice(b"\r\n=yend size=256\r\n");
+
+        let decoded = decode_yenc(&encoded).expect("binary yEnc payload decodes");
+        assert_eq!(decoded, payload);
+    }
 }

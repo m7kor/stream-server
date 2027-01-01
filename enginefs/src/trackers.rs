@@ -122,8 +122,8 @@ impl TrackerManager {
         let last_updated = storage.get_last_updated();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or_default();
 
         let age_secs = now - last_updated;
 
@@ -194,10 +194,36 @@ impl TrackerManager {
         Ok(())
     }
 
-    /// Fetch trackers from URL
+    /// Fetch trackers from URL with bounded time and response size.
     async fn fetch_trackers(&self, url: &str) -> anyhow::Result<Vec<String>> {
-        let response = reqwest::get(url).await?;
-        let text = response.text().await?;
+        const MAX_TRACKER_LIST_BYTES: usize = 2 * 1024 * 1024;
+        let parsed = url::Url::parse(url)?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            anyhow::bail!("Unsupported tracker source scheme: {}", parsed.scheme());
+        }
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .build()?;
+        let response = client.get(parsed).send().await?;
+        if !response.status().is_success() {
+            anyhow::bail!("Tracker source returned HTTP {}", response.status());
+        }
+        if let Some(len) = response.content_length()
+            && len > MAX_TRACKER_LIST_BYTES as u64
+        {
+            anyhow::bail!("Tracker list exceeds maximum allowed size");
+        }
+        let mut body = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+            let chunk = chunk?;
+            if body.len().saturating_add(chunk.len()) > MAX_TRACKER_LIST_BYTES {
+                anyhow::bail!("Tracker list exceeds maximum allowed size");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&body);
 
         let mut trackers = Vec::new();
         for line in text.lines() {

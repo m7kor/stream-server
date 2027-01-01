@@ -1,7 +1,10 @@
 use anyhow::{Result, anyhow};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_native_tls::{TlsConnector, TlsStream};
+
+const MAX_NNTP_RESPONSE_LINE_BYTES: usize = 64 * 1024;
+const MAX_NNTP_BODY_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 #[allow(dead_code)]
 pub struct NntpClient {
@@ -163,33 +166,33 @@ impl Client {
             return Err(anyhow!("Failed to fetch body for {}: {}", msg_id, response));
         }
 
-        // Read until .\r\n with a hard size limit to prevent OOM.
+        // Read until the single-dot terminator. Read as raw bytes: yEnc payloads
+        // are binary and are not guaranteed to be valid UTF-8 per line.
         const MAX_NNTP_BODY_BYTES: usize = 16 * 1024 * 1024;
         let mut body = Vec::new();
         loop {
-            let mut line = String::new();
-            let bytes_read = tokio::time::timeout(
+            let line = tokio::time::timeout(
                 std::time::Duration::from_secs(30),
-                self.stream.read_line(&mut line),
+                read_line_bytes_limited(&mut self.stream, MAX_NNTP_BODY_LINE_BYTES),
             )
             .await
             .map_err(|_| anyhow!("Timed out reading NNTP article body"))??;
-            if bytes_read == 0 {
+            let Some(line) = line else {
                 break; // EOF
-            }
+            };
 
-            if line == ".\r\n" {
+            if matches!(line.as_slice(), b".\r\n" | b".\n" | b".") {
                 break;
             }
             if body.len().saturating_add(line.len()) > MAX_NNTP_BODY_BYTES {
                 return Err(anyhow!("NNTP article body exceeded maximum allowed size"));
             }
 
-            // Dot-unstuffing: If line starts with .., remove first dot
-            if line.starts_with("..") {
-                body.extend_from_slice(&line.as_bytes()[1..]);
+            // Dot-unstuffing: a data line starting with ".." lost one leading dot.
+            if line.starts_with(b"..") {
+                body.extend_from_slice(&line[1..]);
             } else {
-                body.extend_from_slice(line.as_bytes());
+                body.extend_from_slice(&line);
             }
         }
 
@@ -204,15 +207,52 @@ impl Client {
     }
 
     async fn read_response(&mut self) -> Result<String> {
-        let mut line = String::new();
-        tokio::time::timeout(
+        let line = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            self.stream.read_line(&mut line),
+            read_line_bytes_limited(&mut self.stream, MAX_NNTP_RESPONSE_LINE_BYTES),
         )
         .await
         .map_err(|_| anyhow!("Timed out waiting for NNTP response"))??;
-        // pop \r\n
+        let Some(line) = line else {
+            return Err(anyhow!("NNTP server closed the connection"));
+        };
+        let line = String::from_utf8_lossy(&line);
         Ok(line.trim_end().to_string())
+    }
+}
+
+/// Reads one newline-terminated line as raw bytes, enforcing a hard ceiling so
+/// a hostile or broken server cannot make the client allocate without bound.
+/// Returns `Ok(None)` on a clean EOF with no pending bytes.
+async fn read_line_bytes_limited<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut out = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return if out.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(out))
+            };
+        }
+        let (chunk_len, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if out.len().saturating_add(chunk_len) > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "NNTP line exceeded maximum allowed size",
+            ));
+        }
+        out.extend_from_slice(&available[..chunk_len]);
+        reader.consume(chunk_len);
+        if found_newline {
+            return Ok(Some(out));
+        }
     }
 }
 
@@ -237,4 +277,37 @@ async fn connect_public_nntp(host: &str, port: u16) -> Result<TcpStream> {
         "Failed to connect to validated NNTP address: {:?}",
         last_err
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn line_reader_preserves_non_utf8_bytes_and_enforces_limit() {
+        let data = b"abc\r\n\xff\xfe\n".to_vec();
+        let mut reader = BufReader::new(data.as_slice());
+        let first = read_line_bytes_limited(&mut reader, 16)
+            .await
+            .expect("first line")
+            .expect("line present");
+        assert_eq!(first, b"abc\r\n");
+        let second = read_line_bytes_limited(&mut reader, 16)
+            .await
+            .expect("second line")
+            .expect("line present");
+        assert_eq!(second, b"\xff\xfe\n");
+        assert!(
+            read_line_bytes_limited(&mut reader, 16)
+                .await
+                .expect("eof")
+                .is_none()
+        );
+
+        let mut too_small = BufReader::new(&b"abcdefgh\n"[..]);
+        let error = read_line_bytes_limited(&mut too_small, 4)
+            .await
+            .expect_err("oversized line must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
 }

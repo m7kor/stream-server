@@ -3,7 +3,6 @@ pub mod logging;
 use std::{
     collections::{HashSet, VecDeque},
     io::{BufRead, Write},
-    net::SocketAddr,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -11,10 +10,12 @@ use std::{
 use axum::{
     Json,
     body::Body,
-    extract::{ConnectInfo, Query, State},
+    extract::{Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+
+use crate::peer::OptionalPeer;
 use serde::Serialize;
 use serde_json::json;
 use sysinfo::{Pid, System};
@@ -274,44 +275,32 @@ pub fn start_memory_sampler(state: AppState) -> tokio::task::JoinHandle<()> {
     })
 }
 
-pub async fn memory(
-    State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-) -> Response {
-    if let Err(response) = ensure_local(addr) {
+pub async fn memory(State(state): State<AppState>, peer: OptionalPeer) -> Response {
+    if let Err(response) = ensure_local(peer) {
         return response.into_response();
     }
 
     Json(memory_snapshot_for_state(&state).await).into_response()
 }
 
-pub async fn streams(
-    State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-) -> Response {
-    if let Err(response) = ensure_local(addr) {
+pub async fn streams(State(state): State<AppState>, peer: OptionalPeer) -> Response {
+    if let Err(response) = ensure_local(peer) {
         return response.into_response();
     }
 
     Json(state.stream_engine().stream_activity_snapshot().await).into_response()
 }
 
-pub async fn crashes(
-    State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-) -> Response {
-    if let Err(response) = ensure_local(addr) {
+pub async fn crashes(State(state): State<AppState>, peer: OptionalPeer) -> Response {
+    if let Err(response) = ensure_local(peer) {
         return response.into_response();
     }
 
     Json(list_crashes(&state)).into_response()
 }
 
-pub async fn logs(
-    State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-) -> Response {
-    if let Err(response) = ensure_local(addr) {
+pub async fn logs(State(state): State<AppState>, peer: OptionalPeer) -> Response {
+    if let Err(response) = ensure_local(peer) {
         return response.into_response();
     }
 
@@ -320,10 +309,10 @@ pub async fn logs(
 
 pub async fn current_log(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    peer: OptionalPeer,
     Query(query): Query<CurrentLogQuery>,
 ) -> Response {
-    if let Err(response) = ensure_local(addr) {
+    if let Err(response) = ensure_local(peer) {
         return response.into_response();
     }
 
@@ -367,11 +356,8 @@ pub async fn current_log(
     }
 }
 
-pub async fn export(
-    State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-) -> Response {
-    if let Err(response) = ensure_local(addr) {
+pub async fn export(State(state): State<AppState>, peer: OptionalPeer) -> Response {
+    if let Err(response) = ensure_local(peer) {
         return response.into_response();
     }
 
@@ -395,8 +381,8 @@ pub async fn export(
     }
 }
 
-fn ensure_local(addr: SocketAddr) -> Result<(), LocalOnly> {
-    if addr.ip().is_loopback() {
+fn ensure_local(peer: OptionalPeer) -> Result<(), LocalOnly> {
+    if peer.is_local() {
         Ok(())
     } else {
         Err(LocalOnly)

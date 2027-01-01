@@ -2,9 +2,43 @@ use crate::engine::Engine;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
+
+static FFMPEG_BINARY: StdRwLock<Option<std::path::PathBuf>> = StdRwLock::new(None);
+static FFPROBE_BINARY: StdRwLock<Option<std::path::PathBuf>> = StdRwLock::new(None);
+
+/// Overrides the FFmpeg executable used by enginefs (HLS probing/transcoding
+/// and embedded subtitle extraction). Defaults to `ffmpeg` resolved via `PATH`.
+pub fn set_ffmpeg_binary(path: impl Into<std::path::PathBuf>) {
+    *FFMPEG_BINARY
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path.into());
+}
+
+/// Overrides the FFprobe executable used by enginefs. Defaults to `ffprobe`.
+pub fn set_ffprobe_binary(path: impl Into<std::path::PathBuf>) {
+    *FFPROBE_BINARY
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path.into());
+}
+
+pub fn ffmpeg_binary() -> std::path::PathBuf {
+    FFMPEG_BINARY
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .unwrap_or_else(|| std::path::PathBuf::from("ffmpeg"))
+}
+
+pub fn ffprobe_binary() -> std::path::PathBuf {
+    FFPROBE_BINARY
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .unwrap_or_else(|| std::path::PathBuf::from("ffprobe"))
+}
 use tokio::sync::RwLock;
 use tracing::debug;
 

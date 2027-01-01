@@ -235,13 +235,40 @@ async fn download(target: &Path) -> Result<()> {
         std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;
     }
 
-    if let Err(error) = std::fs::rename(&staging, target) {
+    if let Err(error) = install_staged_binary(&staging, target) {
         let _ = std::fs::remove_file(&staging);
         return Err(error).with_context(|| format!("could not install {}", target.display()));
     }
 
     info!(path = %target.display(), bytes = bytes.len(), "yt-dlp installed");
     Ok(())
+}
+
+/// Moves `staging` into place, replacing an existing `target`.
+/// `std::fs::rename` replaces existing files on Unix but fails on Windows when
+/// the destination exists (which is exactly the stale-refresh case), so move
+/// the old file aside first and restore it if the swap fails.
+fn install_staged_binary(staging: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::rename(staging, target) {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            if !target.exists() {
+                return Err(first_error);
+            }
+            let backup = target.with_extension(format!("old-{}", uuid::Uuid::new_v4()));
+            std::fs::rename(target, &backup)?;
+            match std::fs::rename(staging, target) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&backup);
+                    Ok(())
+                }
+                Err(error) => {
+                    let _ = std::fs::rename(&backup, target);
+                    Err(error)
+                }
+            }
+        }
+    }
 }
 
 /// Builds a `yt-dlp` invocation that stays silent and, on Windows, does not flash
@@ -279,5 +306,25 @@ mod tests {
     #[test]
     fn a_missing_binary_is_not_treated_as_stale() {
         assert!(!is_stale(Path::new("does-not-exist")));
+    }
+
+    #[test]
+    fn staged_binary_replaces_an_existing_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("yt-dlp.exe");
+        let staging = temp.path().join("yt-dlp.partial");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::write(&staging, b"new").unwrap();
+
+        install_staged_binary(&staging, &target).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(!staging.exists());
+        let leftovers = std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".old-"))
+            .count();
+        assert_eq!(leftovers, 0);
     }
 }

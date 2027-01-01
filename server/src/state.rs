@@ -220,52 +220,53 @@ impl TrackerStorageBridge {
     }
 }
 
+/// Reads a setting from the synchronous `TrackerStorage` trait. `block_in_place`
+/// panics on current-thread runtimes (for example tests or embedders that drive
+/// the server from a single-threaded runtime), so only use it on multi-thread
+/// runtimes and fall back to a non-blocking `try_read` elsewhere.
+fn with_settings_sync<T>(
+    settings: &Arc<RwLock<ServerSettings>>,
+    fallback: impl FnOnce() -> T,
+    read: impl FnOnce(&ServerSettings) -> T,
+) -> T {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return fallback();
+    };
+    if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        return settings
+            .try_read()
+            .map(|guard| read(&guard))
+            .unwrap_or_else(|_| fallback());
+    }
+    tokio::task::block_in_place(|| {
+        handle.block_on(async {
+            let guard = settings.read().await;
+            read(&guard)
+        })
+    })
+}
+
 impl enginefs::TrackerStorage for TrackerStorageBridge {
     fn get_cached_trackers(&self) -> Vec<String> {
-        // Use blocking_read for sync access from async context
-        // This is safe because we're only reading small data
-        let handle = tokio::runtime::Handle::try_current();
-        match handle {
-            Ok(h) => {
-                // We're in an async context, use block_in_place
-                tokio::task::block_in_place(|| {
-                    h.block_on(async {
-                        let settings = self.settings.read().await;
-                        settings.cached_trackers.clone()
-                    })
-                })
-            }
-            Err(_) => {
-                // Not in async context, shouldn't happen but return empty
-                Vec::new()
-            }
-        }
+        with_settings_sync(&self.settings, Vec::new, |settings| {
+            settings.cached_trackers.clone()
+        })
     }
 
     fn get_last_updated(&self) -> i64 {
-        let handle = tokio::runtime::Handle::try_current();
-        match handle {
-            Ok(h) => tokio::task::block_in_place(|| {
-                h.block_on(async {
-                    let settings = self.settings.read().await;
-                    settings.trackers_last_updated
-                })
-            }),
-            Err(_) => 0,
-        }
+        with_settings_sync(
+            &self.settings,
+            || 0,
+            |settings| settings.trackers_last_updated,
+        )
     }
 
     fn get_source_url(&self) -> String {
-        let handle = tokio::runtime::Handle::try_current();
-        match handle {
-            Ok(h) => tokio::task::block_in_place(|| {
-                h.block_on(async {
-                    let settings = self.settings.read().await;
-                    settings.trackers_source_url.clone()
-                })
-            }),
-            Err(_) => crate::routes::system::default_trackers_url(),
-        }
+        with_settings_sync(
+            &self.settings,
+            crate::routes::system::default_trackers_url,
+            |settings| settings.trackers_source_url.clone(),
+        )
     }
 
     fn save_trackers(&self, trackers: Vec<String>, timestamp: i64) {

@@ -63,6 +63,11 @@ pub async fn stage_update(
         let sig_asset = candidate.assets.checksums_sig.as_ref().ok_or_else(|| {
             UpdateError::invalid_release("release is missing required SHA256SUMS.txt.sig signature")
         })?;
+        if !super::assets::is_safe_asset_name(&sig_asset.name) {
+            return Err(UpdateError::invalid_release(
+                "signature asset name is not allowed",
+            ));
+        }
         let sig_text = super::assets::fetch_signature_text(client, sig_asset).await?;
         super::assets::verify_ed25519_signature(checksum_text.as_bytes(), &sig_text, public_key)?;
         tracing::info!(
@@ -83,6 +88,11 @@ pub async fn stage_update(
         ));
     }
 
+    if !super::assets::is_safe_asset_name(&candidate.assets.checksums.name) {
+        return Err(UpdateError::invalid_release(
+            "checksum asset name is not allowed",
+        ));
+    }
     let checksum_path = dir.join(&candidate.assets.checksums.name);
     tokio::fs::write(&checksum_path, checksum_text).await?;
 

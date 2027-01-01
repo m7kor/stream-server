@@ -191,6 +191,25 @@ impl CacheWriter {
     }
 }
 
+impl Drop for CacheWriter {
+    fn drop(&mut self) {
+        // If extraction aborted early (cancelled task, panic outside the
+        // wrapper, early `?` return), wake readers with an explicit error
+        // instead of leaving them parked on `notify` forever.
+        if !self.state_tx.borrow().is_complete {
+            self.state_tx.send_modify(|state| {
+                if !state.is_complete {
+                    state
+                        .error
+                        .get_or_insert_with(|| "Archive extraction ended before completion".into());
+                    state.is_complete = true;
+                }
+            });
+            self.notify.notify_waiters();
+        }
+    }
+}
+
 /// A synchronous writer that updates the Async Cache state
 pub struct SyncCacheWriter {
     state_tx: watch::Sender<StateSnapshot>,
@@ -403,5 +422,19 @@ mod tests {
             .expect_err("write beyond limit must fail");
         assert!(error.to_string().contains("maximum allowed size"));
         assert!(cache.state_rx.borrow().error.is_some());
+    }
+
+    #[tokio::test]
+    async fn dropped_writer_without_finish_unblocks_readers_with_an_error() {
+        let (cache, writer) = ProgressiveCache::new(None).await.expect("cache");
+        let mut reader = cache.reader().await.expect("reader");
+
+        drop(writer);
+
+        let mut buf = [0u8; 8];
+        let error = tokio::io::AsyncReadExt::read(&mut reader, &mut buf)
+            .await
+            .expect_err("reader must not hang or return clean EOF after aborted extraction");
+        assert!(error.to_string().contains("ended before completion"));
     }
 }

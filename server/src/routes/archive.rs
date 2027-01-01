@@ -453,6 +453,42 @@ fn encode_path_segments(path: &str) -> String {
         .join("/")
 }
 
+/// Keeps an EngineFS stream-acivity counter incremented while a file inside a
+/// torrent archive is being read, and releases it when the reader is dropped.
+struct ArchivePlaybackGuard {
+    engine: std::sync::Arc<enginefs::EngineFS>,
+    info_hash: String,
+    file_idx: usize,
+}
+
+impl ArchivePlaybackGuard {
+    async fn start(
+        engine: std::sync::Arc<enginefs::EngineFS>,
+        info_hash: String,
+        file_idx: usize,
+    ) -> Self {
+        engine.on_stream_start(&info_hash, file_idx).await;
+        Self {
+            engine,
+            info_hash,
+            file_idx,
+        }
+    }
+}
+
+impl Drop for ArchivePlaybackGuard {
+    fn drop(&mut self) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let engine = self.engine.clone();
+            let info_hash = self.info_hash.clone();
+            let file_idx = self.file_idx;
+            runtime.spawn(async move {
+                engine.on_stream_end(&info_hash, file_idx).await;
+            });
+        }
+    }
+}
+
 // New implementation of stream_file
 async fn stream_file(
     state: &AppState,
@@ -476,7 +512,7 @@ async fn stream_file(
         // The path part inside the torrent:
         let archive_internal_path = parts.iter().skip(1).copied().collect::<Vec<_>>().join("/");
 
-        let engine = &state.engine;
+        let engine = state.stream_engine();
         // EngineFS uses string info_hash
 
         if let Some(engine_instance) = engine.get_engine(hash_part).await {
@@ -491,6 +527,11 @@ async fn stream_file(
 
             // Find index
             if let Some(idx) = files.iter().position(|f| f.name == archive_internal_path) {
+                // Register the stream with EngineFS for the lifetime of the
+                // reader so idle cleanup cannot evict the torrent (and pause its
+                // handle) while a long archive playback is still active.
+                let playback_guard =
+                    ArchivePlaybackGuard::start(engine.clone(), hash_part.to_string(), idx).await;
                 // get_file_reader(idx, offset, priority)
                 let reader = handle
                     .get_file_reader(
@@ -506,48 +547,20 @@ async fn stream_file(
                         StatusCode::INTERNAL_SERVER_ERROR
                     })?;
 
-                // Define Wrapper to bridge enginefs::backend::FileStreamTrait to AsyncSeekableReader
-                // FileStreamTrait requires AsyncRead + AsyncSeek + Unpin + Send
-                // AsyncSeekableReader requires AsyncRead + AsyncSeek + Unpin + Send + Sync
-                // Wait, FileStreamTrait is Send?
-                // Checking libtorrent.rs: returns Result<Box<dyn FileStreamTrait>>.
-                // We need to wrap it.
-
-                struct BackendStreamWrapper(Box<dyn enginefs::backend::FileStreamTrait>);
-                // Safety: We assume FileStreamTrait is Send. LibtorrentFileStream is Send.
-                // But generic trait object?
-                // enginefs definition: trait FileStreamTrait: AsyncRead + AsyncSeek + Unpin + Send {}
-                // So wrapper is Send.
-                // Is it Sync? Box<...> is Sync if dyn Trait + Sync.
-                // If not Sync, we can't implement AsyncSeekableReader if it requires Sync.
-                // server/src/archives/mod.rs: pub trait AsyncSeekableReader: ... + Sync {}
-                // We need Sync.
-                // LibtorrentFileStream contains Arc<RwLock<...>> which is Sync.
-                // BUT Type alias is Box<dyn FileStreamTrait>.
-                // If the trait doesn't enforce Sync, we can't guarantee it.
-                // However, we can wrap it in a Mutex? No, that's heavy.
-                // Or we can just implement UnsafeSync wrapper if we are sure?
-                // Or better: Change AsyncSeekableReader to NOT require Sync?
-                // sevenz bridge requires Send (for moving to thread). Does it require Sync?
-                // It takes `Box<dyn AsyncSeekableReader>`.
-                // Bridge moves it to async task (spawn).
-                // Async task is Send.
-                // So reader must be Send. Sync is only needed if accessed from multiple threads concurrently.
-                // We don't do that.
-                // So I should REMOVE Sync from AsyncSeekableReader in `mod.rs`.
-
-                // For now, let's wrap and unsafe impl Sync if needed, OR fix mod.rs.
-                // Fixing mod.rs is cleaner. I will do that in next step.
-                // But for now, let's assume valid.
-
-                // Wrapper impls
+                // Bridge enginefs::backend::FileStreamTrait (AsyncRead + AsyncSeek
+                // + Unpin + Send) to the archive reader trait, tying the EngineFS
+                // stream lifecycle to the reader's lifetime.
+                struct BackendStreamWrapper {
+                    inner: Box<dyn enginefs::backend::FileStreamTrait>,
+                    _playback_guard: ArchivePlaybackGuard,
+                }
                 impl tokio::io::AsyncRead for BackendStreamWrapper {
                     fn poll_read(
                         mut self: std::pin::Pin<&mut Self>,
                         cx: &mut std::task::Context<'_>,
                         buf: &mut tokio::io::ReadBuf<'_>,
                     ) -> std::task::Poll<std::io::Result<()>> {
-                        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+                        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
                     }
                 }
                 impl tokio::io::AsyncSeek for BackendStreamWrapper {
@@ -555,30 +568,30 @@ async fn stream_file(
                         mut self: std::pin::Pin<&mut Self>,
                         position: std::io::SeekFrom,
                     ) -> std::io::Result<()> {
-                        std::pin::Pin::new(&mut self.0).start_seek(position)
+                        std::pin::Pin::new(&mut self.inner).start_seek(position)
                     }
                     fn poll_complete(
                         mut self: std::pin::Pin<&mut Self>,
                         cx: &mut std::task::Context<'_>,
                     ) -> std::task::Poll<std::io::Result<u64>> {
-                        std::pin::Pin::new(&mut self.0).poll_complete(cx)
+                        std::pin::Pin::new(&mut self.inner).poll_complete(cx)
                     }
                 }
-                // If we need Sync and trait doesn't provide it, we are stuck unless we relax requirement or wrap in Mutex.
-                // Mutex provides Sync. Use tokio::sync::Mutex? No, AsyncRead needs &mut.
-                // std::sync::Mutex? Blocks.
-                // Let's modify `AsyncSeekableReader` to NOT require Sync.
 
-                let wrapped_reader = Box::new(BackendStreamWrapper(reader));
+                let wrapped_reader = Box::new(BackendStreamWrapper {
+                    inner: reader,
+                    _playback_guard: playback_guard,
+                });
 
                 // We need to ensure wrapped_reader is `AsyncSeekableReader`.
                 // Ideally `ArchiveReader` accepts `Box<dyn AsyncSeekableReader>`.
 
-                crate::archives::get_archive_reader_from_stream(
-                    wrapped_reader,
-                    &archive_internal_path,
-                )
-                .map_err(|e| {
+                let archive_extension = std::path::Path::new(&archive_internal_path)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or_default();
+                crate::archives::get_archive_reader_from_stream(wrapped_reader, archive_extension)
+                    .map_err(|e| {
                     tracing::error!("Failed to create stream reader: {}", e);
                     StatusCode::INTERNAL_SERVER_ERROR
                 })?

@@ -843,7 +843,20 @@ pub async fn get_https(
         None => return (StatusCode::BAD_REQUEST, "Missing authKey").into_response(),
     };
 
-    let client = reqwest::Client::new();
+    let client = match reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to build HTTP client: {}", e),
+            )
+                .into_response();
+        }
+    };
     let api_url = "https://api.strem.io/api/certificateGet";
 
     let payload = json!({
@@ -906,7 +919,7 @@ pub async fn get_https(
         if let Err(e) = tokio::fs::write(&cert_path, cert).await {
             tracing::error!("Failed to write https-cert.pem: {}", e);
         }
-        if let Err(e) = tokio::fs::write(&key_path, key).await {
+        if let Err(e) = write_private_key_file(&key_path, key.as_bytes()).await {
             tracing::error!("Failed to write https-key.pem: {}", e);
         }
         tracing::info!("Saved HTTPS certificates to {:?}", state.config_dir);
@@ -928,6 +941,30 @@ pub async fn get_https(
         "port": state.http_addr.port()
     }))
     .into_response()
+}
+
+/// Writes the HTTPS private key with owner-only permissions on Unix. The
+/// certificate itself is public material and can use default permissions.
+async fn write_private_key_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).await?;
+    file.write_all(contents).await?;
+    file.flush().await?;
+    // `mode` only applies when the file is created; tighten an existing file
+    // that may have been written with default permissions by an older build.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+    }
+    Ok(())
 }
 
 pub async fn get_samples(

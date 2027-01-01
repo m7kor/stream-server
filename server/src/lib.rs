@@ -166,6 +166,7 @@ mod diagnostics;
 mod ffmpeg_setup;
 mod local_addon;
 mod net_security;
+mod peer;
 mod routes;
 mod ssdp;
 mod state;
@@ -182,6 +183,10 @@ pub struct ServerConfig {
     pub public_base_url: Option<String>,
     pub config_dir: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
+    /// Optional directory containing `ffmpeg`/`ffprobe` (`.exe` on Windows).
+    /// Applied to both the server helpers and enginefs HLS/subtitle commands.
+    /// When unset, `ffmpeg`/`ffprobe` are resolved from `PATH`.
+    pub ffmpeg_dir: Option<PathBuf>,
     pub use_tui: bool,
     pub init_logging: bool,
     pub manage_process_globals: bool,
@@ -224,6 +229,7 @@ impl ServerConfig {
             public_base_url: None,
             config_dir: None,
             cache_dir: None,
+            ffmpeg_dir: None,
             use_tui: false,
             init_logging: false,
             manage_process_globals: false,
@@ -264,6 +270,7 @@ impl ServerConfig {
             public_base_url: Some(format!("http://127.0.0.1:{DEFAULT_HTTP_PORT}")),
             config_dir: None,
             cache_dir: None,
+            ffmpeg_dir: None,
             use_tui: false,
             init_logging: true,
             manage_process_globals: true,
@@ -504,6 +511,9 @@ async fn run_inner(
         }
     }
 
+    if let Some(dir) = cfg.ffmpeg_dir.as_deref() {
+        ffmpeg_setup::set_managed_ffmpeg_dir(dir);
+    }
     if cfg.setup_ffmpeg
         && let Err(e) = ffmpeg_setup::setup_ffmpeg().await
     {

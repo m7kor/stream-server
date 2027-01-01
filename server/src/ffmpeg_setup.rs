@@ -44,6 +44,21 @@ fn tool_binary(name: &str) -> PathBuf {
 
 fn remember_bin_dir(bin_dir: &Path) {
     let _ = FFMPEG_BIN_DIR.set(bin_dir.to_path_buf());
+    set_managed_ffmpeg_dir(bin_dir);
+}
+
+/// Points both the server helpers and the enginefs HLS/subtitle pipeline at
+/// the same FFmpeg/FFprobe executables. Without this, auto-installed FFmpeg on
+/// Windows would work for server probes but enginefs would still look for
+/// `ffmpeg` on `PATH` and fail transcoding.
+pub(crate) fn set_managed_ffmpeg_dir(bin_dir: &Path) {
+    let (ffmpeg, ffprobe) = if cfg!(windows) {
+        (bin_dir.join("ffmpeg.exe"), bin_dir.join("ffprobe.exe"))
+    } else {
+        (bin_dir.join("ffmpeg"), bin_dir.join("ffprobe"))
+    };
+    enginefs::set_ffmpeg_binary(ffmpeg);
+    enginefs::set_ffprobe_binary(ffprobe);
 }
 
 #[derive(Debug)]

@@ -264,6 +264,9 @@ async fn create_session_internal(
         }
     };
 
+    if config.servers.is_empty() {
+        return (StatusCode::BAD_REQUEST, "No NZB servers provided").into_response();
+    }
     for server in &config.servers {
         if let Err(reason) = validate_nzb_server(server) {
             return (StatusCode::BAD_REQUEST, reason).into_response();

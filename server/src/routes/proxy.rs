@@ -258,6 +258,19 @@ fn build_proxy_uri(absolute_uri: &str, custom_headers: &[(String, String)]) -> S
 }
 
 fn rewrite_playlist(body: &str, base_url: &Url, custom_headers: &[(String, String)]) -> String {
+    // Playlist URIs are consumed by players and may end up in history, logs or
+    // crash reports. Forward credential headers on the initial playlist fetch,
+    // but never embed them in rewritten segment URLs.
+    let headers_for_urls: Vec<(String, String)> = custom_headers
+        .iter()
+        .filter(|(name, _)| {
+            !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "authorization" | "cookie"
+            )
+        })
+        .cloned()
+        .collect();
     let mut rewritten = String::new();
     for line in body.lines() {
         if line.is_empty() {
@@ -277,7 +290,7 @@ fn rewrite_playlist(body: &str, base_url: &Url, custom_headers: &[(String, Strin
                             .map(|u: Url| u.to_string())
                             .unwrap_or_else(|_| uri.to_string())
                     };
-                    let proxy_uri = build_proxy_uri(&absolute_uri, custom_headers);
+                    let proxy_uri = build_proxy_uri(&absolute_uri, &headers_for_urls);
                     rewritten.push_str(&line[..start + 5]);
                     rewritten.push_str(&proxy_uri);
                     rewritten.push_str(&rest[end..]);
@@ -296,7 +309,7 @@ fn rewrite_playlist(body: &str, base_url: &Url, custom_headers: &[(String, Strin
                     .map(|u: Url| u.to_string())
                     .unwrap_or_else(|_| line.to_string())
             };
-            let proxy_uri = build_proxy_uri(&absolute_uri, custom_headers);
+            let proxy_uri = build_proxy_uri(&absolute_uri, &headers_for_urls);
             rewritten.push_str(&proxy_uri);
             rewritten.push('\n');
         }
@@ -332,6 +345,21 @@ mod tests {
         assert!(out.contains("/proxy/?"));
         assert!(out.contains("h=Referer%3Ahttps%3A%2F%2Fsite.example"));
         assert!(out.contains("https%3A%2F%2Fcdn.example.com%2Flive%2Fseg0.ts"));
+    }
+
+    #[test]
+    fn playlist_rewrite_never_embeds_credentials_in_segment_urls() {
+        let base = Url::parse("https://cdn.example.com/live/master.m3u8").unwrap();
+        let headers = vec![
+            ("Referer".to_string(), "https://site.example".to_string()),
+            ("Authorization".to_string(), "Bearer secret".to_string()),
+            ("Cookie".to_string(), "session=secret".to_string()),
+        ];
+        let out = rewrite_playlist("#EXTM3U\nseg0.ts\n", &base, &headers);
+        assert!(out.contains("h=Referer%3Ahttps%3A%2F%2Fsite.example"));
+        assert!(!out.to_ascii_lowercase().contains("secret"));
+        assert!(!out.to_ascii_lowercase().contains("authorization"));
+        assert!(!out.to_ascii_lowercase().contains("cookie"));
     }
 
     #[tokio::test]

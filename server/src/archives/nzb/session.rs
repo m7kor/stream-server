@@ -2,6 +2,13 @@ use super::nntp::Client as NntpClient;
 use super::parser::Nzb;
 use anyhow::{Result, anyhow};
 use std::sync::Arc;
+use std::time::Duration;
+
+const MAX_CONNECTIONS_PER_SERVER: usize = 32;
+const MAX_TOTAL_CONNECTIONS: usize = 64;
+/// Upper bound on how long a single segment fetch may wait for a pooled
+/// connection before failing the stream request instead of hanging forever.
+const POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
@@ -33,10 +40,11 @@ pub struct NzbSession {
 
 impl NzbSession {
     pub async fn new(key: String, config: NzbConfig, nzb_content: String) -> Result<Self> {
+        if config.servers.is_empty() {
+            return Err(anyhow!("No NZB server configured"));
+        }
         let nzb = super::parser::parse_nzb_xml(&nzb_content)?;
 
-        const MAX_CONNECTIONS_PER_SERVER: usize = 32;
-        const MAX_TOTAL_CONNECTIONS: usize = 64;
         let total_connections: usize = config
             .servers
             .iter()
@@ -57,14 +65,8 @@ impl NzbSession {
                         return;
                     }
                     spawned += 1;
-                    match NntpClient::connect(&server.host, server.port, server.ssl).await {
-                        Ok(mut client) => {
-                            if let (Some(u), Some(p)) = (&server.user, &server.pass)
-                                && let Err(e) = client.authenticate(u, p).await
-                            {
-                                tracing::error!("NNTP Auth failed for {}: {}", server.host, e);
-                                continue;
-                            }
+                    match connect_authenticated(server).await {
+                        Ok(client) => {
                             let _ = tx_clone.send(client).await;
                         }
                         Err(e) => {
@@ -86,11 +88,16 @@ impl NzbSession {
     }
 
     pub async fn fetch_segment(&self, message_id: &str) -> Result<Vec<u8>> {
-        let mut client = self
-            .pool_receiver
-            .recv()
-            .await
-            .map_err(|_| anyhow!("Connection pool closed"))?;
+        let mut client =
+            match tokio::time::timeout(POOL_WAIT_TIMEOUT, self.pool_receiver.recv()).await {
+                Ok(Ok(client)) => client,
+                Ok(Err(_)) => return Err(anyhow!("Connection pool closed")),
+                Err(_) => {
+                    return Err(anyhow!(
+                        "Timed out waiting for an NNTP connection from the pool"
+                    ));
+                }
+            };
 
         let result = client.fetch_body(message_id).await;
 
@@ -101,18 +108,31 @@ impl NzbSession {
             }
             Err(e) => {
                 tracing::warn!("Failed to fetch article: {}", e);
-                // If error is recoverable, maybe put back?
-                // For now, if we fail to fetch body, client might be in bad state or connection dropped.
-                // We rely on pool not putting it back to drop it.
-                // But wait, if I don't send it back, I lose a slot.
-                // I should probably drop the client and spawn a replacement or try to reconnect.
-                // For MVP: drop.
+                // The connection may be desynchronised or dead; drop it and
+                // asynchronously replenish the pool so later segments do not
+                // starve or block forever waiting for a slot.
+                spawn_pool_replacement(self.pool.clone(), self.config.servers.clone());
                 Err(e)
             }
         }
     }
 
     pub fn stream_file(&self, filename: &str) -> Result<super::stream::NzbFileStream> {
+        // Prefer an exact subject match, then fall back to the Stremio-style
+        // substring match used by existing clients.
+        let exact = self.nzb.files.iter().find(|f| {
+            f.subject == filename
+                || f.subject
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|tail| tail == filename)
+        });
+        if let Some(file) = exact {
+            return Ok(super::stream::NzbFileStream::new(
+                Arc::new(self.clone()),
+                file.clone(),
+            ));
+        }
         // Find file
         let file = self.nzb.files.iter().find(|f| {
             // Very naive match: subject contains filename
@@ -129,4 +149,39 @@ impl NzbSession {
             Err(anyhow!("File not found in NZB: {}", filename))
         }
     }
+}
+
+async fn connect_authenticated(server: &NzbServerConfig) -> Result<NntpClient> {
+    let mut client = NntpClient::connect(&server.host, server.port, server.ssl).await?;
+    if let (Some(user), Some(pass)) = (&server.user, &server.pass) {
+        client.authenticate(user, pass).await?;
+    }
+    Ok(client)
+}
+
+fn spawn_pool_replacement(pool: async_channel::Sender<NntpClient>, servers: Vec<NzbServerConfig>) {
+    tokio::spawn(async move {
+        for attempt in 0..3u32 {
+            for server in &servers {
+                match connect_authenticated(server).await {
+                    Ok(client) => {
+                        // If the session has been dropped the channel is closed
+                        // and the replacement connection is dropped with it.
+                        let _ = pool.send(client).await;
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            host = %server.host,
+                            attempt,
+                            error = %e,
+                            "Failed to replenish NNTP connection"
+                        );
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt + 1))).await;
+        }
+        tracing::error!("Could not replenish the NNTP connection pool after retries");
+    });
 }

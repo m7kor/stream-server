@@ -183,8 +183,42 @@ fn in_process_router_tracks_state_generation_and_enforces_auth() -> anyhow::Resu
     let runtime = tokio::runtime::Runtime::new()?;
     let response = runtime.block_on(router.clone().oneshot(unauthorized))?;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let response = runtime.block_on(router.oneshot(authorized))?;
+    let response = runtime.block_on(router.clone().oneshot(authorized))?;
     assert_eq!(response.status(), StatusCode::OK);
+
+    // Diagnostics and update handlers are local-only on TCP, but an
+    // in-process dispatch has no socket peer; it must still be served once the
+    // token guard has accepted the request.
+    for path in [
+        "/diagnostics/logs",
+        "/diagnostics/logs/current?format=json&lines=10",
+        "/diagnostics/memory",
+        "/update/status",
+        "/update/changelog?force=false",
+    ] {
+        let request = Request::builder()
+            .uri(path)
+            .header(header::HOST, "127.0.0.1:11470")
+            .header("x-stremio-token", token)
+            .body(Body::empty())?;
+        let response = runtime.block_on(router.clone().oneshot(request))?;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "in-process request to {path} must succeed"
+        );
+
+        let request = Request::builder()
+            .uri(path)
+            .header(header::HOST, "127.0.0.1:11470")
+            .body(Body::empty())?;
+        let response = runtime.block_on(router.clone().oneshot(request))?;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "in-process request to {path} without a token must be rejected"
+        );
+    }
 
     handle.shutdown()?;
     handle.join()?;

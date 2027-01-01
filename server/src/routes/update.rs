@@ -1,3 +1,4 @@
+use crate::peer::OptionalPeer;
 use crate::{
     state::AppState,
     updater::{
@@ -6,14 +7,13 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Query, State},
+    extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::net::SocketAddr;
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -62,11 +62,8 @@ pub fn router() -> Router<AppState> {
         .route("/cancel", post(cancel))
 }
 
-async fn status(
-    State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-) -> Response {
-    if let Err(response) = ensure_local(addr) {
+async fn status(State(state): State<AppState>, peer: OptionalPeer) -> Response {
+    if let Err(response) = ensure_local(peer) {
         return response.into_response();
     }
 
@@ -78,10 +75,10 @@ async fn status(
 
 async fn changelog(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    peer: OptionalPeer,
     Query(query): Query<ChangelogQuery>,
 ) -> Response {
-    if let Err(response) = ensure_local(addr) {
+    if let Err(response) = ensure_local(peer) {
         return response.into_response();
     }
 
@@ -91,10 +88,10 @@ async fn changelog(
 
 async fn check(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    peer: OptionalPeer,
     payload: Option<Json<CheckRequest>>,
 ) -> Response {
-    if let Err(response) = ensure_local(addr) {
+    if let Err(response) = ensure_local(peer) {
         return response.into_response();
     }
 
@@ -110,11 +107,8 @@ async fn check(
     }
 }
 
-async fn download(
-    State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-) -> Response {
-    if let Err(response) = ensure_local(addr) {
+async fn download(State(state): State<AppState>, peer: OptionalPeer) -> Response {
+    if let Err(response) = ensure_local(peer) {
         return response.into_response();
     }
 
@@ -126,10 +120,10 @@ async fn download(
 
 async fn install(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    peer: OptionalPeer,
     payload: Option<Json<InstallRequest>>,
 ) -> Response {
-    if let Err(response) = ensure_local(addr) {
+    if let Err(response) = ensure_local(peer) {
         return response.into_response();
     }
 
@@ -145,11 +139,8 @@ async fn install(
     }
 }
 
-async fn cancel(
-    State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-) -> Response {
-    if let Err(response) = ensure_local(addr) {
+async fn cancel(State(state): State<AppState>, peer: OptionalPeer) -> Response {
+    if let Err(response) = ensure_local(peer) {
         return response.into_response();
     }
 
@@ -159,8 +150,8 @@ async fn cancel(
     }
 }
 
-fn ensure_local(addr: SocketAddr) -> Result<(), LocalOnly> {
-    if addr.ip().is_loopback() {
+fn ensure_local(peer: OptionalPeer) -> Result<(), LocalOnly> {
+    if peer.is_local() {
         Ok(())
     } else {
         Err(LocalOnly)

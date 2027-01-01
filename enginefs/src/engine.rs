@@ -655,7 +655,7 @@ impl<H: TorrentHandle> Engine<H> {
 
         // Use ffmpeg to extract and convert to VTT
         // ffmpeg -i input.mkv -map 0:s:INDEX -c:s webvtt -f webvtt -
-        let mut cmd = tokio::process::Command::new("ffmpeg");
+        let mut cmd = tokio::process::Command::new(crate::ffmpeg_binary());
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -704,7 +704,7 @@ async fn probe_embedded_subtitles(
         return Err(anyhow::anyhow!("Refusing non-local path for ffprobe"));
     }
     tracing::info!("[SUBTITLES] Executing ffprobe on: {}", path);
-    let mut cmd = tokio::process::Command::new("ffprobe");
+    let mut cmd = tokio::process::Command::new(crate::ffprobe_binary());
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;

@@ -226,7 +226,7 @@ impl HlsEngine {
         if file_path.starts_with('-') {
             return Err(anyhow::anyhow!("Refusing option-like probe input"));
         }
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(crate::ffmpeg_binary());
         configure_low_impact_ffmpeg(&mut cmd);
         cmd.kill_on_drop(true);
         cmd.args(["-protocol_whitelist", "http,https,tcp,tls,crypto,file,pipe"]);
@@ -540,7 +540,7 @@ impl HlsEngine {
         duration: f64,
         config: &TranscodeConfig,
     ) -> anyhow::Result<TranscodeProcess> {
-        let mut cmd = tokio::process::Command::new("ffmpeg");
+        let mut cmd = tokio::process::Command::new(crate::ffmpeg_binary());
         configure_low_impact_ffmpeg(&mut cmd);
 
         // Reduce FFmpeg verbosity
@@ -733,7 +733,7 @@ impl HlsEngine {
         audio_stream_index: usize,
         config: &TranscodeConfig,
     ) -> anyhow::Result<TranscodeProcess> {
-        let mut cmd = tokio::process::Command::new("ffmpeg");
+        let mut cmd = tokio::process::Command::new(crate::ffmpeg_binary());
         configure_low_impact_ffmpeg(&mut cmd);
 
         cmd.args(["-loglevel", "warning"]);

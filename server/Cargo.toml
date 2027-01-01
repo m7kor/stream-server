@@ -70,7 +70,7 @@ axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 ssdp-client = "2.1.0"
 fslock = "0.2.1"
 open = { version = "5.3.3", optional = true }
-image = { version = "0.25.9", optional = true }
+image = { version = "0.25.9", default-features = false, features = ["png"], optional = true }
 zip = "9.10.1"
 async-sevenz = { path = "../bindings/async-sevenz" }
 chrono = "0.4.42"

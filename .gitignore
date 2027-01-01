@@ -1,5 +1,7 @@
 /target
 /target-patched
+/vendor/ringbuf/target
+/vendor/ringbuf/Cargo.lock
 /libtorrent-downloads
 /rqbit-downloads
 /vcpkg

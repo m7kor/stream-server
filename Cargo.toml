@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["vendor/ringbuf"]
 members = [
     "enginefs",
     "server",
@@ -10,6 +11,13 @@ members = [
     "updater-helper",
     "settings-gui",
 ]
+
+[patch.crates-io]
+# ringbuf 0.4.8 (required by librqbit-utp 0.7.0) has a panic-safety
+# double-free advisory (RUSTSEC-2026-0293) fixed only in ringbuf >= 0.5.2.
+# This local 0.4.9 copy backports the upstream fix without forcing an
+# incompatible semver bump; see vendor/ringbuf/SECURITY-PATCH.md.
+ringbuf = { path = "vendor/ringbuf" }
 
 [profile.release]
 opt-level = "z"

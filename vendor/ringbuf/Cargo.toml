@@ -1,0 +1,33 @@
+[package]
+name = "ringbuf"
+# Local security backport: 0.4.8 + panic-safety fix for Consumer::skip/clear
+# (RUSTSEC-2026-0293, upstream PR agerasev/ringbuf#60). Version 0.4.9 keeps
+# semver compatibility with librqbit-utp 0.7.0's `ringbuf = "0.4.7"` requirement
+# until a librqbit release switches to ringbuf >= 0.5.2.
+version = "0.4.9"
+edition = "2021"
+authors = ["Alexey Gerasev <alexey.gerasev@gmail.com>"]
+description = "Lock-free SPSC FIFO ring buffer with direct access to inner data"
+documentation = "https://docs.rs/ringbuf"
+repository = "https://github.com/agerasev/ringbuf.git"
+readme = "README.md"
+keywords = ["lock-free", "spsc", "ring-buffer", "rb", "fifo"]
+categories = ["concurrency", "data-structures", "no-std"]
+license = "MIT/Apache-2.0"
+
+[lib]
+name = "ringbuf"
+path = "src/lib.rs"
+
+[features]
+default = ["std"]
+std = ["alloc", "portable-atomic?/std", "portable-atomic-util?/std"]
+portable-atomic = ["dep:portable-atomic", "dep:portable-atomic-util"]
+alloc = ["portable-atomic-util?/alloc"]
+bench = []
+test_local = []
+
+[dependencies]
+crossbeam-utils = { version = "0.8", default-features = false }
+portable-atomic = { version = "1", default-features = false, optional = true }
+portable-atomic-util = { version = "0.2", default-features = false, optional = true }

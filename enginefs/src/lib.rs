@@ -90,7 +90,8 @@ pub struct BackendEngineFS<B: TorrentBackend> {
     /// wanted at a time. Single-file torrents bypass this selector.
     active_multifile_files: Arc<RwLock<HashMap<String, MultiFileActiveSelection>>>,
     priority_generation: Arc<AtomicU64>,
-    /// Optional disk cache for persisting completed files
+    /// Optional disk cache for persisting completed files (libtorrent backend only)
+    #[cfg_attr(not(feature = "libtorrent"), allow(dead_code))]
     disk_cache: Option<Arc<disk_cache::DiskCacheManager>>,
 }
 
@@ -1403,11 +1404,22 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
     }
 }
 
+/// librqbit backend constructors and compatibility shims for the server-facing
+/// engine API. librqbit manages its own session/priority lifecycle, so the
+/// libtorrent-specific dynamic session controls are intentionally no-ops here.
 #[cfg(all(feature = "librqbit", not(feature = "libtorrent")))]
 impl BackendEngineFS<LibrqbitBackend> {
     pub async fn new(
         root_dir: std::path::PathBuf,
-        _cache_config: crate::backend::priorities::EngineCacheConfig,
+        config: crate::backend::BackendConfig,
+    ) -> Result<Self> {
+        Self::new_with_storage(root_dir, config, None).await
+    }
+
+    pub async fn new_with_storage(
+        root_dir: std::path::PathBuf,
+        _config: crate::backend::BackendConfig,
+        _tracker_storage: Option<Arc<dyn crate::trackers::TrackerStorage>>,
     ) -> Result<Self> {
         let download_dir = root_dir.join("rqbit-downloads");
         let (backend, restored) = LibrqbitBackend::new(download_dir.clone()).await?;
@@ -1418,6 +1430,35 @@ impl BackendEngineFS<LibrqbitBackend> {
             download_dir,
         ))
     }
+
+    /// librqbit stores torrent data directly in its download directory, so the
+    /// disk-backed and memory-backed engine share the same implementation.
+    pub async fn new_disk_backed(
+        root_dir: std::path::PathBuf,
+        config: crate::backend::BackendConfig,
+        tracker_storage: Option<Arc<dyn crate::trackers::TrackerStorage>>,
+    ) -> Result<Self> {
+        Self::new_with_storage(root_dir, config, tracker_storage).await
+    }
+
+    /// Session speed/profile changes are applied at creation time by librqbit;
+    /// live updates are not supported by this backend yet.
+    pub async fn update_speed_profile(&self, _profile: &crate::backend::TorrentSpeedProfile) {}
+
+    pub async fn update_torrent_settings(
+        &self,
+        _profile: &crate::backend::TorrentSpeedProfile,
+        _privacy: &crate::backend::TorrentPrivacyConfig,
+    ) {
+    }
+
+    pub async fn focus_torrent(&self, _target_info_hash: &str) {}
+
+    pub async fn resume_all_torrents(&self) {}
+
+    pub async fn pause_all_torrents(&self) {}
+
+    pub async fn set_streaming_mode(&self, _enabled: bool) {}
 }
 
 #[cfg(feature = "libtorrent")]

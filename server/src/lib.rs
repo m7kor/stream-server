@@ -54,21 +54,27 @@ fn bump_state_generation() -> u64 {
 const STANDALONE_AUTH_TOKEN_FILE: &str = "auth-token";
 const AUTH_TOKEN_MIN_BYTES: usize = 32;
 
+fn is_valid_auth_token(token: &str) -> bool {
+    token.len() >= AUTH_TOKEN_MIN_BYTES
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn read_valid_standalone_auth_token(path: &Path) -> Option<String> {
+    let existing = std::fs::read_to_string(path).ok()?;
+    let trimmed = existing.trim();
+    is_valid_auth_token(trimmed).then(|| trimmed.to_owned())
+}
+
 /// Loads the persisted standalone token or generates a new 256-bit one and
 /// stores it atomically with owner-only permissions on Unix. Standalone
 /// servers must always authenticate control/API traffic; embedded clients pass
 /// their own per-run token through `ServerConfig::auth_token`.
 fn load_or_create_standalone_auth_token(config_dir: &Path) -> anyhow::Result<String> {
     let token_path = config_dir.join(STANDALONE_AUTH_TOKEN_FILE);
-    if let Ok(existing) = std::fs::read_to_string(&token_path) {
-        let trimmed = existing.trim();
-        if trimmed.len() >= AUTH_TOKEN_MIN_BYTES
-            && trimmed
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Ok(trimmed.to_owned());
-        }
+    if let Some(token) = read_valid_standalone_auth_token(&token_path) {
+        return Ok(token);
     }
 
     use ring::rand::SecureRandom as _;
@@ -101,22 +107,41 @@ fn load_or_create_standalone_auth_token(config_dir: &Path) -> anyhow::Result<Str
             return Err(error.into());
         }
     }
-    // On Windows rename fails when the destination exists; an invalid/legacy
-    // token file is replaced after the fresh temp file is fully synced.
-    if token_path.exists() {
-        let _ = std::fs::remove_file(&token_path);
+
+    // Publish atomically. If another process wins the race (or an invalid
+    // legacy token occupies the path), prefer whichever valid token is now on
+    // disk and only replace a file that fails validation.
+    for attempt in 0..2 {
+        match std::fs::rename(&temp_path, &token_path) {
+            Ok(()) => return Ok(token),
+            Err(error) => {
+                if let Some(existing) = read_valid_standalone_auth_token(&token_path) {
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Ok(existing);
+                }
+                if attempt == 0 {
+                    // Windows rename cannot overwrite; drop the invalid file and retry once.
+                    let _ = std::fs::remove_file(&token_path);
+                    continue;
+                }
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(error.into());
+            }
+        }
     }
-    if let Err(error) = std::fs::rename(&temp_path, &token_path) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(error.into());
-    }
-    Ok(token)
+    unreachable!("standalone auth token publication always returns on the final attempt")
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[cfg(all(
+    feature = "tray",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
 pub mod tray;
 
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[cfg(not(all(
+    feature = "tray",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+)))]
 pub mod tray {
     #[derive(Default)]
     pub struct TrayStats;
@@ -171,11 +196,13 @@ pub struct ServerConfig {
     pub enable_background_update_checker: bool,
     pub enable_local_addon_scan: bool,
     pub graceful_shutdown_timeout: Duration,
-    /// Optional shared secret required for sensitive/control endpoints (or all
-    /// endpoints when `allow_lan` is enabled). Falls back to
-    /// `STREMIO_SERVER_AUTH_TOKEN` when unset.
+    /// Shared secret required for control/sensitive endpoints (all endpoints
+    /// except `/heartbeat` when `allow_lan` is enabled). Embedded callers
+    /// should pass a per-run random token; standalone binaries generate and
+    /// persist one in `<config_dir>/auth-token`. Embedded configs never read
+    /// `STREMIO_SERVER_AUTH_TOKEN` from the environment.
     pub auth_token: Option<String>,
-    /// Explicitly allow non-loopback peers (requires a non-empty auth token).
+    /// Explicitly allow non-loopback peers. Ignored unless `auth_token` is set.
     pub allow_lan: bool,
 }
 
@@ -186,6 +213,10 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    /// Hermetic defaults for in-process embedding: loopback only, no process
+    /// globals, no logging takeover, no ffmpeg setup, no background network
+    /// work, and no implicit environment-derived security settings. Callers
+    /// choose `config_dir`/`cache_dir`, an auth token, and the port.
     pub fn embedded() -> Self {
         Self {
             http_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_HTTP_PORT)),
@@ -212,6 +243,9 @@ impl ServerConfig {
         }
     }
 
+    /// Defaults for the standalone desktop/server binary. This is the only
+    /// constructor that reads `STREMIO_SERVER_AUTH_TOKEN` and
+    /// `STREMIO_SERVER_ALLOW_LAN` from the process environment.
     pub fn binary_default() -> Self {
         let auth_token = std::env::var("STREMIO_SERVER_AUTH_TOKEN")
             .ok()
@@ -924,16 +958,14 @@ impl SecurityConfig {
         }
     }
 
+    /// Builds the security configuration for a server instance. Embedded
+    /// configs are hermetic: they never read process environment variables, so
+    /// a stale `STREMIO_SERVER_AUTH_TOKEN` in the desktop session cannot change
+    /// the in-process server's auth behavior. Standalone binaries resolve their
+    /// token in [`ServerConfig::binary_default`] and
+    /// [`load_or_create_standalone_auth_token`].
     pub fn from_server_config(cfg: &ServerConfig) -> Self {
-        let auth_token = cfg
-            .auth_token
-            .clone()
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| {
-                std::env::var("STREMIO_SERVER_AUTH_TOKEN")
-                    .ok()
-                    .filter(|t| !t.trim().is_empty())
-            });
+        let auth_token = cfg.auth_token.clone().filter(|t| !t.trim().is_empty());
         let allow_lan = cfg.allow_lan && auth_token.is_some();
         Self {
             auth_token,
@@ -1228,7 +1260,12 @@ fn is_public_route(method: &axum::http::Method, path: &str) -> bool {
     }
     let trimmed = path.trim_start_matches('/');
     let segments: Vec<&str> = trimmed.split('/').collect();
-    let is_subtitle_file = |name: &str| name == "subtitles.vtt" || name.starts_with("subtitles.");
+    let is_subtitle_file = |name: &str| {
+        matches!(
+            name,
+            "subtitles.vtt" | "subtitles.srt" | "subtitles.ass" | "subtitles.ssa"
+        )
+    };
     match segments.as_slice() {
         [only] => is_subtitle_file(only),
         [hash, file_idx] => {
@@ -1654,6 +1691,8 @@ mod security_tests {
         assert!(is_public_route(&get, &format!("/stream/{hash}/12")));
         assert!(is_public_route(&get, &format!("/{hash}/0/subtitles.vtt")));
         assert!(!is_public_route(&post, "/heartbeat"));
+        assert!(!is_public_route(&get, "/subtitles.json"));
+        assert!(!is_public_route(&get, &format!("/{hash}/0/subtitles.exe")));
         assert!(!is_public_route(&get, "/settings"));
         assert!(!is_public_route(&get, "/list"));
         assert!(!is_public_route(&get, "/proxy/?d=https://example.com"));

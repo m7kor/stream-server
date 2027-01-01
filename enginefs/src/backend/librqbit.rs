@@ -62,30 +62,28 @@ impl LibrqbitBackend {
         if let Ok(mut entries) = tokio::fs::read_dir(&cache_dir).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
                 let path = entry.path();
-                if path.extension().is_some_and(|ext| ext == "torrent") {
-                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        let info_hash = stem.to_string();
-                        if !restored_handles.contains_key(&info_hash) {
-                            if let Ok(bytes) = tokio::fs::read(&path).await {
-                                let bytes = bytes::Bytes::from(bytes);
-                                let add_torrent = librqbit::AddTorrent::from_bytes(bytes);
-                                match session.add_torrent(add_torrent, None).await {
-                                    Ok(response) => {
-                                        if let librqbit::AddTorrentResponse::Added(_, handle)
-                                        | librqbit::AddTorrentResponse::AlreadyManaged(
-                                            _,
-                                            handle,
-                                        ) = response
-                                        {
-                                            restored_handles.insert(
-                                                info_hash.clone(),
-                                                LibrqbitHandle { handle, info_hash },
-                                            );
-                                        }
-                                    }
-                                    Err(e) => warn!(error = %e, "Failed to add torrent from cache"),
+                if path.extension().is_some_and(|ext| ext == "torrent")
+                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                {
+                    let info_hash = stem.to_string();
+                    if !restored_handles.contains_key(&info_hash)
+                        && let Ok(bytes) = tokio::fs::read(&path).await
+                    {
+                        let bytes = bytes::Bytes::from(bytes);
+                        let add_torrent = librqbit::AddTorrent::from_bytes(bytes);
+                        match session.add_torrent(add_torrent, None).await {
+                            Ok(response) => {
+                                if let librqbit::AddTorrentResponse::Added(_, handle)
+                                | librqbit::AddTorrentResponse::AlreadyManaged(_, handle) =
+                                    response
+                                {
+                                    restored_handles.insert(
+                                        info_hash.clone(),
+                                        LibrqbitHandle { handle, info_hash },
+                                    );
                                 }
                             }
+                            Err(e) => warn!(error = %e, "Failed to add torrent from cache"),
                         }
                     }
                 }

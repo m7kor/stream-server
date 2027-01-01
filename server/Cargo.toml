@@ -18,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 jni = "0.22.4"
 once_cell = "1.19"
-enginefs = { path = "../enginefs" }
+enginefs = { path = "../enginefs", default-features = false }
 axum = { version = "0.8.8", features = ["default"] }
 tokio = { version = "1.42", features = ["full"] }
 tower-http = { version = "0.7.0", features = ["cors", "trace", "fs", "limit", "catch-panic"] }
@@ -47,7 +47,6 @@ async-rar = { path = "../bindings/async-rar" }
 lz-str = "0.2.1"
 tempfile = "3.23.0"
 mimalloc = { version = "0.1.48", default-features = false }
-rayon = "1.11.0"
 sha2 = "0.11.0"
 semver = "1.0"
 ratatui = "0.30.0"
@@ -63,7 +62,6 @@ tar = "0.4.44"
 flate2 = "1.1.5"
 uuid = "1.19.0"
 quick-xml = { version = "0.43.0", features = ["serialize"] }
-yenc = "0.2.2"
 tokio-native-tls = "0.3.1"
 native-tls = "0.2.14"
 async-channel = "2.5.0"
@@ -71,23 +69,22 @@ bytes = "1.11.0"
 axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 ssdp-client = "2.1.0"
 fslock = "0.2.1"
-open = "5.3.3"
-image = "0.25.9"
-ico = "0.5.0"
+open = { version = "5.3.3", optional = true }
+image = { version = "0.25.9", optional = true }
 zip = "9.10.1"
 async-sevenz = { path = "../bindings/async-sevenz" }
 chrono = "0.4.42"
 sysinfo = "0.39.5"
 
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
-tao = "0.37.2"
-settings-gui = { path = "../settings-gui" }
+tao = { version = "0.37.2", optional = true }
+settings-gui = { path = "../settings-gui", optional = true }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
-tray-icon = { version = "0.24.1", default-features = false }
+tray-icon = { version = "0.24.1", default-features = false, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-tray-icon = { version = "0.24.1", default-features = false, features = ["gtk"] }
+tray-icon = { version = "0.24.1", default-features = false, features = ["gtk"], optional = true }
 keyring = { version = "3.6.3", default-features = false, features = ["sync-secret-service", "vendored"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -112,9 +109,13 @@ windows = { version = "0.62.2", features = [
 tower = { version = "0.5.3", features = ["util"] }
 
 [features]
-default = ["libtorrent"]
+# `tray` pulls in tao/tray-icon/settings-gui for the standalone desktop shell.
+# Embedders should depend on `stream-server` with `default-features = false`
+# and select only the engine features they need.
+default = ["libtorrent", "tray"]
 libtorrent = ["enginefs/libtorrent"]
 librqbit = ["enginefs/librqbit", "dep:librqbit"]
+tray = ["dep:tao", "dep:tray-icon", "dep:settings-gui", "dep:open", "dep:image"]
 
 [package.metadata.deb]
 maintainer = "stream-server maintainers"

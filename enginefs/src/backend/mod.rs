@@ -36,7 +36,6 @@ pub trait TorrentBackend: Send + Sync {
     async fn remove_torrent(&self, info_hash: &str) -> Result<()>;
     async fn list_torrents(&self) -> Vec<String>;
     async fn memory_diagnostics(&self) -> BackendMemoryDiagnostics;
-    fn set_seeding_enabled(&self, _enabled: bool) {}
 }
 
 #[async_trait::async_trait]
@@ -270,7 +269,8 @@ pub struct TorrentSpeedProfile {
     pub bt_request_timeout: u64,
 }
 
-pub const DEFAULT_BT_MAX_CONNECTIONS: u64 = 800;
+pub const DEFAULT_BT_MAX_CONNECTIONS: u64 = 300;
+pub const LEGACY_DEFAULT_BT_MAX_CONNECTIONS: u64 = 800;
 pub const LEGACY_UNLIMITED_BT_MAX_CONNECTIONS: u64 = 65535;
 pub const MAX_EFFECTIVE_BT_CONNECTIONS: u64 = 1200;
 pub const MIN_EFFECTIVE_BT_CONNECTIONS: u64 = 80;

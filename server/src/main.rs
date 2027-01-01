@@ -101,7 +101,9 @@ mod app {
                 }
 
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
-                *server_control_clone.lock().unwrap() = Some(tx);
+                *server_control_clone
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tx);
 
                 let mut cfg = stream_server::ServerConfig::binary_default();
                 cfg.use_tui = use_tui;
@@ -127,7 +129,9 @@ mod app {
                     }
                 }
 
-                *server_control_clone.lock().unwrap() = None;
+                *server_control_clone
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             }
         });
 
@@ -148,7 +152,6 @@ mod app {
         let stats_item = tray_handle.stats_item;
         let update_item = tray_handle.update_item;
         let auto_update_item = tray_handle.auto_update_item;
-        let seeding_item = tray_handle.seeding_item;
         let install_update_item = tray_handle.install_update_item;
 
         event_loop.run(move |event, _, control_flow| {
@@ -176,15 +179,13 @@ mod app {
                     }
                     stream_server::tray::UserEvent::Restart => {
                         tracing::info!("Restart requested from tray");
-                        let tx = server_control.lock().unwrap().take();
+                        let tx = server_control
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
                         if let Some(tx) = tx {
                             let _ = tx.blocking_send(());
                         }
-                    }
-                    stream_server::tray::UserEvent::ToggleSeeding => {
-                        let enabled = seeding_item.is_checked();
-                        tray_stats.set_seeding_enabled(enabled);
-                        stream_server::tray::trigger_seeding_toggle(enabled);
                     }
                     stream_server::tray::UserEvent::ToggleAutoUpdate => {
                         let enabled = auto_update_item.is_checked();
@@ -200,7 +201,10 @@ mod app {
                     stream_server::tray::UserEvent::Quit => {
                         keep_running.store(false, Ordering::Relaxed);
                         tracing::info!("Quit requested from tray");
-                        let tx = server_control.lock().unwrap().take();
+                        let tx = server_control
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
                         if let Some(tx) = tx {
                             let _ = tx.blocking_send(());
                         }
@@ -214,7 +218,6 @@ mod app {
                         stats_item.set_text(&stats_line);
                         update_item.set_text(tray_stats.format_update_line());
                         auto_update_item.set_checked(tray_stats.auto_update_enabled());
-                        seeding_item.set_checked(tray_stats.seeding_enabled());
                         install_update_item.set_enabled(tray_stats.update_install_enabled());
                     }
                 }
@@ -308,10 +311,10 @@ mod app {
         ];
 
         for (program, args) in attempts {
-            if let Ok(status) = std::process::Command::new(program).args(args).status() {
-                if status.success() {
-                    return;
-                }
+            if let Ok(status) = std::process::Command::new(program).args(args).status()
+                && status.success()
+            {
+                return;
             }
         }
 

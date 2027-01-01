@@ -122,7 +122,6 @@ export component AppWindow inherits Window {
     in-out property <bool> auto-update-enabled;
     in-out property <string> update-channel;
     in-out property <string> update-check-interval-hours;
-    in-out property <bool> seeding-enabled;
     in-out property <string> changelog-status;
     in-out property <string> changelog-current-version;
     in-out property <string> changelog-latest-version;
@@ -155,7 +154,7 @@ export component AppWindow inherits Window {
     callback section-changed(int);
 
     property <[string]> section-titles: [
-        "General", "Privacy", "Network", "Proxy", "Speed", "Updates & Seeding", "Logs"
+        "General", "Privacy", "Network", "Proxy", "Speed", "Updates", "Logs"
     ];
 
     Rectangle {
@@ -220,7 +219,7 @@ export component AppWindow inherits Window {
                 NavItem { label: root.sidebar-width > 120px ? "Network" : ""; icon: Icons.network; index: 2; selected <=> root.selected-section; }
                 NavItem { label: root.sidebar-width > 120px ? "Proxy" : ""; icon: Icons.proxy; index: 3; selected <=> root.selected-section; }
                 NavItem { label: root.sidebar-width > 120px ? "Speed" : ""; icon: Icons.speed; index: 4; selected <=> root.selected-section; }
-                NavItem { label: root.sidebar-width > 120px ? "Updates & Seeding" : ""; icon: Icons.updates; index: 5; selected <=> root.selected-section; }
+                NavItem { label: root.sidebar-width > 120px ? "Updates" : ""; icon: Icons.updates; index: 5; selected <=> root.selected-section; }
                 NavItem { label: root.sidebar-width > 120px ? "Logs" : ""; icon: Icons.logs; index: 6; selected <=> root.selected-section; }
 
                 Rectangle { vertical-stretch: 1; }
@@ -449,7 +448,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // ---------------- Updates & Seeding ----------------
+                    // ---------------- Updates ----------------
                     if root.selected-section == 5 : Card {
                         ToggleRow { label: "Auto update"; checked <=> root.auto-update-enabled; }
                         FieldRow {
@@ -467,7 +466,6 @@ export component AppWindow inherits Window {
                             label: "Update interval (hours)";
                             TextField { text <=> root.update-check-interval-hours; horizontal-stretch: 1; }
                         }
-                        ToggleRow { label: "Seed after download"; checked <=> root.seeding-enabled; }
                     }
 
                     if root.selected-section == 5 : Card {

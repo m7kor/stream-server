@@ -15,5 +15,7 @@ members = [
 opt-level = "z"
 lto = true
 codegen-units = 1
-panic = "abort"
+# Keep unwinding enabled: the HTTP server relies on CatchPanicLayer to isolate
+# a panicking request handler instead of terminating the whole process.
+panic = "unwind"
 strip = true

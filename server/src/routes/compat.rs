@@ -246,10 +246,7 @@ pub fn unsupported(feature: &str) -> Response {
 }
 
 pub fn empty_ok() -> Response {
-    Response::builder()
-        .status(StatusCode::OK)
-        .body(Body::empty())
-        .unwrap()
+    StatusCode::OK.into_response()
 }
 
 #[cfg(test)]

@@ -200,20 +200,10 @@ pub struct ServerSettings {
     /// URL to fetch public tracker list (configurable)
     #[serde(rename = "trackersSourceUrl", default = "default_trackers_url")]
     pub trackers_source_url: String,
-
-    /// When true (default), torrents continue seeding after download
-    /// completes, improving swarm health and download speeds from reciprocal
-    /// peers.  When false, torrents are paused once their download finishes.
-    #[serde(rename = "seedingEnabled", default = "default_seeding_enabled")]
-    pub seeding_enabled: bool,
 }
 
 pub fn default_trackers_url() -> String {
     "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt".to_string()
-}
-
-pub fn default_seeding_enabled() -> bool {
-    true
 }
 
 pub fn default_auto_update_enabled() -> bool {
@@ -388,7 +378,7 @@ impl Default for ServerSettings {
                 .unwrap_or_else(|_| "/usr/bin/stremio-server".to_string()),
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             cache_root,
-            cache_size: 10.0 * 1024.0 * 1024.0 * 1024.0, // 10GB
+            cache_size: 4.0 * 1024.0 * 1024.0 * 1024.0, // 4GB
             proxy_streams_enabled: false,
             bt_max_connections: enginefs::backend::DEFAULT_BT_MAX_CONNECTIONS,
             bt_handshake_timeout: 20000,
@@ -426,7 +416,6 @@ impl Default for ServerSettings {
             cached_trackers: Vec::new(),
             trackers_last_updated: 0,
             trackers_source_url: default_trackers_url(),
-            seeding_enabled: default_seeding_enabled(),
         }
     }
 }
@@ -450,7 +439,16 @@ pub async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 pub async fn update_settings(state: &AppState, payload: &Value) -> anyhow::Result<()> {
-    tracing::debug!("update_settings: received payload: {:?}", payload);
+    // Never log the raw payload: it can contain proxy credentials.
+    let mut logged_payload = payload.clone();
+    if let Some(obj) = logged_payload.as_object_mut() {
+        for key in ["btProxyPassword", "bt_proxy_password"] {
+            if obj.contains_key(key) {
+                obj.insert(key.to_owned(), json!("[redacted]"));
+            }
+        }
+    }
+    tracing::debug!("update_settings: received payload: {:?}", logged_payload);
 
     // Merge with existing settings
     let mut settings = state.settings.write().await;
@@ -630,14 +628,7 @@ pub async fn update_settings(state: &AppState, payload: &Value) -> anyhow::Resul
         {
             settings.update_check_interval_hours = hours.max(1);
         }
-        if let Some(v) = obj.get("seedingEnabled")
-            && let Some(enabled) = v.as_bool()
-        {
-            settings.seeding_enabled = enabled;
-        }
     }
-
-    let seeding_enabled = settings.seeding_enabled;
 
     // Build new speed profile from updated settings
     let new_profile = enginefs::backend::TorrentSpeedProfile {
@@ -685,9 +676,6 @@ pub async fn update_settings(state: &AppState, payload: &Value) -> anyhow::Resul
         .update_torrent_settings(&new_profile, &new_privacy)
         .await;
 
-    state.engine.set_seeding_enabled(seeding_enabled);
-    state.download_engine.set_seeding_enabled(seeding_enabled);
-
     // Save to disk
     state.save_settings().await?;
 
@@ -732,7 +720,12 @@ pub async fn probe_hwaccel() -> Vec<String> {
 
 async fn probe_hwaccel_uncached() -> Vec<String> {
     let mut profiles = Vec::new();
-    let mut cmd = tokio::process::Command::new("ffmpeg");
+    let mut cmd = tokio::process::Command::new(crate::ffmpeg_setup::ffmpeg_binary());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.kill_on_drop(true).args(["-hide_banner", "-encoders"]);
     let output = match tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await {
         Ok(Ok(o)) => String::from_utf8_lossy(&o.stdout).to_string(),
@@ -783,7 +776,12 @@ async fn probe_hwaccel_uncached() -> Vec<String> {
 }
 
 async fn verify_h264_encoder(encoder: &str) -> bool {
-    let mut cmd = tokio::process::Command::new("ffmpeg");
+    let mut cmd = tokio::process::Command::new(crate::ffmpeg_setup::ffmpeg_binary());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.kill_on_drop(true);
     cmd.args([
         "-hide_banner",

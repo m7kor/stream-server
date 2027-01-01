@@ -52,6 +52,7 @@ pub fn scan_background(root: String, index: LocalIndex) -> JoinHandle<()> {
                     if let Ok(reader) = crate::archives::get_archive_reader(path).await
                         && let Ok(entries) = reader.list_files().await
                     {
+                        let archive_key = index_ref.register_archive(&path_str);
                         for entry in entries {
                             // Skip directories
                             if entry.is_dir {
@@ -81,11 +82,11 @@ pub fn scan_background(root: String, index: LocalIndex) -> JoinHandle<()> {
                                     String::new()
                                 };
 
-                                // Encode path: archive:{archive_path}|{internal_path}
-                                // Using pipe separator to avoid colon confusion with drive letters?
-                                // Or just standard: archive://{archive_path}?file={internal}
-                                // Let's use a custom prefix we can parse.
-                                let archive_marker = format!("archive:{}|{}", path_str, entry.path);
+                                // Encode: archive:{archive_key}|{internal_path}. The
+                                // scanner keeps the mapping from the opaque key to the
+                                // filesystem path so clients never choose local files.
+                                let archive_marker =
+                                    format!("archive:{}|{}", archive_key, entry.path);
 
                                 let item = IndexItem {
                                     id,

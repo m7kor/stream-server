@@ -227,6 +227,7 @@ impl HlsEngine {
             return Err(anyhow::anyhow!("Refusing option-like probe input"));
         }
         let mut cmd = Command::new("ffmpeg");
+        configure_low_impact_ffmpeg(&mut cmd);
         cmd.kill_on_drop(true);
         cmd.args(["-protocol_whitelist", "http,https,tcp,tls,crypto,file,pipe"]);
         cmd.arg("-analyzeduration").arg(analyzeduration.to_string());

@@ -6,14 +6,17 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use std::path::Path;
 use tokio::sync::mpsc;
 
 pub fn start(state: Arc<AppState>) -> JoinHandle<()> {
     tokio::spawn(async move {
         debug!("Cache cleaner started");
 
-        // Channel for file system events
-        let (tx, mut rx) = mpsc::channel::<()>(100);
+        // Unbounded/coalescing channel: the notify callback runs on a dedicated
+        // watcher thread and must never block on filesystem events while a
+        // cleanup pass is traversing or deleting files.
+        let (tx, mut rx) = mpsc::unbounded_channel::<()>();
 
         // Setup Watcher
         // We use a sync watcher bridge to async channel
@@ -29,7 +32,7 @@ pub fn start(state: Arc<AppState>) -> JoinHandle<()> {
                                 | notify::EventKind::Modify(_)
                                 | notify::EventKind::Remove(_)
                         ) {
-                            let _ = tx_clone.blocking_send(());
+                            let _ = tx_clone.send(());
                         }
                     }
                     Err(e) => error!("Watch error: {:?}", e),
@@ -121,30 +124,7 @@ async fn clean_cache(state: &Arc<AppState>) -> anyhow::Result<()> {
     }
 
     // 1. Identify protected files matching current active engines
-    let mut protected_paths = HashSet::new();
-
-    for (root, engines) in [
-        (
-            state.engine.download_dir.clone(),
-            state.engine.get_all_statistics().await,
-        ),
-        (
-            state.download_engine.download_dir.clone(),
-            state.download_engine.get_all_statistics().await,
-        ),
-    ] {
-        for (_, stats) in engines {
-            if !stats.files.is_empty() {
-                for file in stats.files {
-                    let path = root.join(&file.path);
-                    protected_paths.insert(path);
-                }
-            } else {
-                let path = root.join(&stats.name);
-                protected_paths.insert(path);
-            }
-        }
-    }
+    let protected_paths = active_protected_paths(state).await;
 
     // 2. Scan and Evict immediately based on age (30 days)
     let thirty_days = Duration::from_secs(30 * 24 * 60 * 60);
@@ -189,6 +169,12 @@ async fn clean_cache(state: &Arc<AppState>) -> anyhow::Result<()> {
                                     .duration_since(modified)
                                     .unwrap_or(Duration::from_secs(0));
                                 if age > thirty_days {
+                                    // Re-check live active downloads immediately before
+                                    // deleting: the initial snapshot predates this walk.
+                                    if is_protected_now(state, &path).await {
+                                        total_size += size;
+                                        continue;
+                                    }
                                     info!("File older than 30 days, deleting: {:?}", path);
                                     if let Err(e) = tokio::fs::remove_file(&path).await {
                                         error!("Failed to delete file {:?}: {}", path, e);
@@ -241,12 +227,14 @@ async fn clean_cache(state: &Arc<AppState>) -> anyhow::Result<()> {
                 break;
             }
 
+            if is_protected_now(state, &path).await {
+                continue;
+            }
             if size > limit {
                 info!(
-                    "cache soft limit exceeded by single retained file: {:?} size={} limit={}",
+                    "evicting oversized cache file: {:?} size={} limit={}",
                     path, size, limit
                 );
-                continue;
             }
 
             debug!("Deleting old file (size limit): {:?}", path);
@@ -272,6 +260,39 @@ async fn clean_cache(state: &Arc<AppState>) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+async fn active_protected_paths(state: &Arc<AppState>) -> HashSet<std::path::PathBuf> {
+    let mut protected_paths = HashSet::new();
+    for (root, engines) in [
+        (
+            state.engine.download_dir.clone(),
+            state.engine.get_all_statistics().await,
+        ),
+        (
+            state.download_engine.download_dir.clone(),
+            state.download_engine.get_all_statistics().await,
+        ),
+    ] {
+        for (_, stats) in engines {
+            if !stats.files.is_empty() {
+                for file in stats.files {
+                    protected_paths.insert(root.join(&file.path));
+                }
+            } else {
+                protected_paths.insert(root.join(&stats.name));
+            }
+        }
+    }
+    protected_paths
+}
+
+async fn is_protected_now(state: &Arc<AppState>, candidate: &Path) -> bool {
+    let protected = active_protected_paths(state).await;
+    protected.contains(candidate)
+        || protected
+            .iter()
+            .any(|protected_path| candidate.starts_with(protected_path))
 }
 
 async fn remove_empty_parents(mut dir: &std::path::Path, root: &std::path::Path) {
@@ -350,7 +371,7 @@ pub async fn get_cache_summary(
             }
         }
     }
-    entries_list.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    entries_list.sort_by_key(|entry| std::cmp::Reverse(entry.size_bytes));
     entries_list.truncate(10);
     axum::Json(CacheSummary {
         total_bytes,
@@ -362,7 +383,18 @@ pub async fn get_cache_summary(
 
 fn validate_relative_cache_path(raw: &str) -> Option<std::path::PathBuf> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains(':')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+    {
+        return None;
+    }
+    if trimmed
+        .split(['/', '\\'])
+        .any(|part| part.is_empty() || part == "." || part == ".." || part == ".metadata")
+    {
         return None;
     }
     let path = std::path::Path::new(trimmed);
@@ -457,6 +489,10 @@ mod tests {
         assert!(validate_relative_cache_path("show/../../secret").is_none());
         assert!(validate_relative_cache_path("/etc/passwd").is_none());
         assert!(validate_relative_cache_path(r"C:\Windows\System32\cmd.exe").is_none());
+        assert!(validate_relative_cache_path("C:/Windows/System32/cmd.exe").is_none());
+        assert!(validate_relative_cache_path(r"\\server\share\file.mkv").is_none());
+        assert!(validate_relative_cache_path(r"show\..\secret").is_none());
+        assert!(validate_relative_cache_path("show/file.mkv:stream").is_none());
         assert!(validate_relative_cache_path(".metadata/foo.meta").is_none());
         assert!(validate_relative_cache_path("").is_none());
         assert!(validate_relative_cache_path("Show/Ep01.mkv").is_some());

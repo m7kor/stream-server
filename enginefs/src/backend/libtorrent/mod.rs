@@ -804,8 +804,4 @@ impl TorrentBackend for LibtorrentBackend {
                 .collect(),
         }
     }
-
-    fn set_seeding_enabled(&self, enabled: bool) {
-        self.playback.set_seeding_enabled(enabled);
-    }
 }

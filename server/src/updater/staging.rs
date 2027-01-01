@@ -30,11 +30,25 @@ pub struct StagedUpdate {
     pub hashes: HashMap<String, String>,
 }
 
+fn is_safe_version_component(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && !version.contains("..")
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+}
+
 pub async fn stage_update(
     client: &reqwest::Client,
     staging_root: PathBuf,
     candidate: &UpdateCandidate,
 ) -> Result<StagedUpdate, UpdateError> {
+    if !is_safe_version_component(&candidate.version) {
+        return Err(UpdateError::invalid_release(
+            "release version is not a safe path component",
+        ));
+    }
     let dir = staging_root.join(format!("v{}", candidate.version));
     if dir.exists() {
         tokio::fs::remove_dir_all(&dir).await?;
@@ -42,6 +56,25 @@ pub async fn stage_update(
     tokio::fs::create_dir_all(&dir).await?;
 
     let checksum_text = fetch_checksum_text(client, &candidate.assets.checksums).await?;
+    if let Some(public_key) = super::assets::UPDATE_SIGNING_PUBLIC_KEY
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let sig_asset = candidate.assets.checksums_sig.as_ref().ok_or_else(|| {
+            UpdateError::invalid_release("release is missing required SHA256SUMS.txt.sig signature")
+        })?;
+        let sig_text = super::assets::fetch_signature_text(client, sig_asset).await?;
+        super::assets::verify_ed25519_signature(checksum_text.as_bytes(), &sig_text, public_key)?;
+        tracing::info!(
+            tag = %candidate.tag,
+            "verified Ed25519 signature over server SHA256SUMS.txt"
+        );
+    } else {
+        tracing::warn!(
+            tag = %candidate.tag,
+            "STREMIO_UPDATE_PUBLIC_KEY is not configured; falling back to unsigned SHA-256 verification"
+        );
+    }
     let checksums = parse_sha256sums(&checksum_text);
     if checksums.is_empty() {
         return Err(UpdateError::new(
@@ -89,6 +122,11 @@ async fn download_and_verify(
     asset: &ReleaseAssetInfo,
     checksums: &HashMap<String, String>,
 ) -> Result<PathBuf, UpdateError> {
+    if !super::assets::is_safe_asset_name(&asset.name) {
+        return Err(UpdateError::invalid_release(
+            "release asset name is not allowed",
+        ));
+    }
     let dest = dir.join(&asset.name);
     download_asset(client, asset, &dest).await?;
     verify_file_checksum(asset, &dest, checksums).await?;

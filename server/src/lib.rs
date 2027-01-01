@@ -13,7 +13,7 @@ use std::{
     future::{IntoFuture, pending},
     io::IsTerminal,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -31,6 +31,88 @@ pub const DEFAULT_HTTPS_PORT: u16 = 12470;
 pub static GLOBAL_STATE: once_cell::sync::Lazy<std::sync::RwLock<Option<AppState>>> =
     once_cell::sync::Lazy::new(|| std::sync::RwLock::new(None));
 
+/// Security configuration that was actually used to start the server. In-process
+/// routers built via [`build_router`] must enforce the same token as the live
+/// HTTP server instead of re-reading the environment and silently dropping it.
+static ACTIVE_SECURITY: once_cell::sync::Lazy<std::sync::RwLock<Option<SecurityConfig>>> =
+    once_cell::sync::Lazy::new(|| std::sync::RwLock::new(None));
+
+/// Bumped whenever the global server state or active security config changes.
+/// Cached in-process routers can compare this generation to avoid serving a
+/// router built from an outdated `AppState`/`SecurityConfig`.
+static STATE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns the current global state/security generation.
+pub fn state_generation() -> u64 {
+    STATE_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn bump_state_generation() -> u64 {
+    STATE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+const STANDALONE_AUTH_TOKEN_FILE: &str = "auth-token";
+const AUTH_TOKEN_MIN_BYTES: usize = 32;
+
+/// Loads the persisted standalone token or generates a new 256-bit one and
+/// stores it atomically with owner-only permissions on Unix. Standalone
+/// servers must always authenticate control/API traffic; embedded clients pass
+/// their own per-run token through `ServerConfig::auth_token`.
+fn load_or_create_standalone_auth_token(config_dir: &Path) -> anyhow::Result<String> {
+    let token_path = config_dir.join(STANDALONE_AUTH_TOKEN_FILE);
+    if let Ok(existing) = std::fs::read_to_string(&token_path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= AUTH_TOKEN_MIN_BYTES
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Ok(trimmed.to_owned());
+        }
+    }
+
+    use ring::rand::SecureRandom as _;
+    let rng = ring::rand::SystemRandom::new();
+    let mut bytes = [0u8; 32];
+    rng.fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("operating-system random source unavailable"))?;
+    let token = hex::encode(bytes);
+
+    let temp_path = config_dir.join(format!(
+        ".{STANDALONE_AUTH_TOKEN_FILE}.{}.tmp",
+        uuid::Uuid::new_v4()
+    ));
+    {
+        use std::io::Write as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp_path)?;
+        if let Err(error) = file
+            .write_all(token.as_bytes())
+            .and_then(|()| file.write_all(b"\n"))
+            .and_then(|()| file.sync_all())
+        {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error.into());
+        }
+    }
+    // On Windows rename fails when the destination exists; an invalid/legacy
+    // token file is replaced after the fresh temp file is fully synced.
+    if token_path.exists() {
+        let _ = std::fs::remove_file(&token_path);
+    }
+    if let Err(error) = std::fs::rename(&temp_path, &token_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error.into());
+    }
+    Ok(token)
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub mod tray;
 
@@ -44,7 +126,6 @@ pub mod tray {
         }
         pub fn update(&self, _down: f64, _up: f64, _peers: u64, _active: usize) {}
         pub fn set_auto_update_enabled(&self, _enabled: bool) {}
-        pub fn set_seeding_enabled(&self, _enabled: bool) {}
         pub fn update_update_status(&self, _label: String, _install_enabled: bool) {}
         pub fn format_update_line(&self) -> String {
             String::new()
@@ -261,7 +342,7 @@ pub async fn run_with_tray_stats(
 }
 
 async fn run_inner(
-    cfg: ServerConfig,
+    mut cfg: ServerConfig,
     mut external_shutdown_rx: tokio::sync::mpsc::Receiver<()>,
     tray_stats: Option<Arc<tray::TrayStats>>,
     ready_tx: Option<tokio::sync::oneshot::Sender<SocketAddr>>,
@@ -300,6 +381,25 @@ async fn run_inner(
     tokio::fs::create_dir_all(&config_dir).await?;
     tokio::fs::create_dir_all(&cache_dir).await?;
     tokio::fs::create_dir_all(&log_dir).await?;
+
+    // Standalone binaries always enforce a token. Embedded clients provide
+    // their own per-run token via ServerConfig, while standalone invocations
+    // persist a generated token in the config directory for API clients.
+    if cfg.auth_token.is_none() && cfg.manage_process_globals {
+        let token = load_or_create_standalone_auth_token(&config_dir)
+            .context("failed to initialize standalone auth token")?;
+        tracing::info!(
+            token_file = %config_dir.join(STANDALONE_AUTH_TOKEN_FILE).display(),
+            "standalone auth token loaded; protected routes require X-Stremio-Token"
+        );
+        if cfg.print_startup {
+            println!(
+                "Auth token file: {}",
+                config_dir.join(STANDALONE_AUTH_TOKEN_FILE).display()
+            );
+        }
+        cfg.auth_token = Some(token);
+    }
 
     diagnostics::logging::init_process_start();
     if cfg.manage_process_globals {
@@ -525,14 +625,7 @@ async fn run_inner(
         if let Ok(mut guard) = GLOBAL_STATE.write() {
             *guard = Some(state.clone());
         }
-    }
-
-    {
-        let settings = settings_arc.read().await;
-        state.engine.set_seeding_enabled(settings.seeding_enabled);
-        state
-            .download_engine
-            .set_seeding_enabled(settings.seeding_enabled);
+        bump_state_generation();
     }
 
     let mut background_tasks = Vec::new();
@@ -541,6 +634,21 @@ async fn run_inner(
     }
     if cfg.enable_memory_sampler {
         background_tasks.push(diagnostics::start_memory_sampler(state.clone()));
+    }
+    {
+        let cleanup_state = state.clone();
+        background_tasks.push(diagnostics::logging::spawn_logged(
+            "session-reaper",
+            async move {
+                loop {
+                    tokio::time::sleep(crate::state::SESSION_CLEANUP_INTERVAL).await;
+                    let removed = cleanup_state.prune_expired_sessions();
+                    if removed > 0 {
+                        tracing::debug!(removed, "pruned expired archive/NZB sessions");
+                    }
+                }
+            },
+        ));
     }
     if cfg.enable_background_update_checker {
         background_tasks.push(
@@ -588,7 +696,6 @@ async fn run_inner(
 
                     let settings = settings_clone.read().await.clone();
                     stats.set_auto_update_enabled(settings.auto_update_enabled);
-                    stats.set_seeding_enabled(settings.seeding_enabled);
                     let update_status = updater_clone.status(settings.update_channel).await;
                     let install_enabled = matches!(
                         update_status.state,
@@ -639,6 +746,10 @@ async fn run_inner(
     }
 
     let security = SecurityConfig::from_server_config(&cfg);
+    if let Ok(mut guard) = ACTIVE_SECURITY.write() {
+        *guard = Some(security.clone());
+    }
+    bump_state_generation();
     let app = build_router_with_security(state, security);
 
     tracing::info!("listening on {}", bound_http_addr);
@@ -758,6 +869,7 @@ async fn run_inner(
         if let Ok(mut guard) = GLOBAL_STATE.write() {
             *guard = None;
         }
+        bump_state_generation();
     }
 
     Ok(shutdown_source)
@@ -784,7 +896,12 @@ fn connectable_addr(addr: SocketAddr) -> SocketAddr {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    build_router_with_security(state, SecurityConfig::from_env())
+    let security = ACTIVE_SECURITY
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .unwrap_or_else(SecurityConfig::from_env);
+    build_router_with_security(state, security)
 }
 
 #[derive(Clone, Debug)]
@@ -947,7 +1064,18 @@ pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> 
         .nest("/tgz", routes::archive::router())
         .nest("/nzb", routes::nzb::router())
         .nest("/local-addon", local_addon::get_router())
-        .nest("/proxy", routes::proxy::router())
+        .route(
+            "/proxy",
+            axum::routing::any(routes::proxy::proxy_root_handler),
+        )
+        .route(
+            "/proxy/",
+            axum::routing::any(routes::proxy::proxy_root_handler),
+        )
+        .route(
+            "/proxy/{*rest}",
+            axum::routing::any(routes::proxy::proxy_handler),
+        )
         .nest("/ftp", routes::ftp::router())
         .route("/samples/{filename}", get(routes::system::get_samples))
         .route("/hlsv2/status", get(routes::hls::hls_status))
@@ -1060,6 +1188,64 @@ fn is_allowed_origin(origin: &HeaderValue) -> bool {
     matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(is_loopback_host)
 }
 
+/// Browser requests must be same-origin with the server (or come from the
+/// `stremio` scheme). Allowing arbitrary loopback ports let any local web page
+/// issue credentialed requests to the server (CSRF).
+fn is_allowed_origin_for_host(origin: &HeaderValue, host: Option<&str>) -> bool {
+    let Ok(raw) = origin.to_str() else {
+        return false;
+    };
+    let Ok(origin_url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if origin_url.scheme() == "stremio" {
+        return true;
+    }
+    if !matches!(origin_url.scheme(), "http" | "https")
+        || !origin_url.host_str().is_some_and(is_loopback_host)
+    {
+        return false;
+    }
+    let Some(host) = host else {
+        return false;
+    };
+    let candidate = format!("{}://{}", origin_url.scheme(), host);
+    let Ok(candidate_url) = url::Url::parse(&candidate) else {
+        return false;
+    };
+    candidate_url.origin() == origin_url.origin()
+}
+
+/// Explicit allowlist of unauthenticated read-only routes reachable from
+/// loopback without a token. Everything else is denied by default whenever a
+/// token is configured, so newly added routes cannot accidentally ship open.
+fn is_public_route(method: &axum::http::Method, path: &str) -> bool {
+    if !matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD) {
+        return false;
+    }
+    if matches!(path, "/" | "/heartbeat" | "/favicon.ico" | "/thumb.jpg") {
+        return true;
+    }
+    let trimmed = path.trim_start_matches('/');
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    let is_subtitle_file = |name: &str| name == "subtitles.vtt" || name.starts_with("subtitles.");
+    match segments.as_slice() {
+        [only] => is_subtitle_file(only),
+        [hash, file_idx] => {
+            net_security::is_valid_info_hash(hash) && file_idx.parse::<u32>().is_ok()
+        }
+        ["stream", hash, file_idx] => {
+            net_security::is_valid_info_hash(hash) && file_idx.parse::<u32>().is_ok()
+        }
+        [hash, file_idx, subtitle]
+            if net_security::is_valid_info_hash(hash) && file_idx.parse::<u32>().is_ok() =>
+        {
+            is_subtitle_file(subtitle)
+        }
+        _ => false,
+    }
+}
+
 fn is_sensitive_control_path(path: &str) -> bool {
     path == "/settings"
         || path == "/removeAll"
@@ -1078,14 +1264,24 @@ fn is_sensitive_control_path(path: &str) -> bool {
         || path.starts_with("/cache")
         || path.starts_with("/proxy")
         || path.starts_with("/ftp")
-        || path.starts_with("/casting/transcode")
-        || path.starts_with("/casting/convert")
+        || path.starts_with("/casting")
         || path.starts_with("/zip")
         || path.starts_with("/rar")
         || path.starts_with("/7zip")
         || path.starts_with("/tar")
         || path.starts_with("/tgz")
         || path.starts_with("/nzb")
+        || path == "/list"
+        || path == "/stats.json"
+        || path == "/network-info"
+        || path == "/device-info"
+        || path == "/hwaccel-profiler"
+        || path.starts_with("/opensubHash")
+        || path.starts_with("/subtitlesTracks")
+        || path.starts_with("/local-addon")
+        || path.starts_with("/samples")
+        || path.ends_with("/downloader")
+        || path.contains("/downloader/")
         || path.ends_with("/create")
         || path.ends_with("/remove")
 }
@@ -1094,7 +1290,9 @@ fn is_cross_site_fetch(req: &Request) -> bool {
     req.headers()
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
+        .is_some_and(|v| {
+            v.eq_ignore_ascii_case("cross-site") || v.eq_ignore_ascii_case("same-site")
+        })
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1160,25 +1358,44 @@ async fn local_security_guard(
         }
     }
 
-    // 3. Reject cross-origin browser requests and cross-site Fetch metadata
-    //    (blocks `<img src=...>` CSRF triggers against GET endpoints).
+    // 3. Reject cross-origin browser requests and cross-site/same-site Fetch
+    //    metadata (blocks CSRF against GET endpoints from other local ports).
+    let host_header = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
     if let Some(origin) = req.headers().get(header::ORIGIN)
-        && !is_allowed_origin(origin)
+        && !is_allowed_origin_for_host(origin, host_header)
     {
         return (StatusCode::FORBIDDEN, "Forbidden origin").into_response();
     }
     if is_cross_site_fetch(&req) {
         return (StatusCode::FORBIDDEN, "Cross-site request blocked").into_response();
     }
+    // Top-level browser navigations to state-changing control endpoints are
+    // never legitimate and can be triggered without CORS (e.g. <img>/link).
+    if is_sensitive_control_path(path)
+        && req
+            .headers()
+            .get("sec-fetch-mode")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("navigate"))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "Navigation to control endpoint blocked",
+        )
+            .into_response();
+    }
 
-    // 4. Token enforcement:
+    // 4. Token enforcement (default-deny allowlist):
     //    - In LAN mode, every endpoint except `/heartbeat` requires the token.
-    //    - In loopback mode, all sensitive/mutating/proxy/fetch routes require
-    //      the token whenever one is configured.
+    //    - On loopback, only explicit read-only playback/subtitle routes are
+    //      public; every other endpoint requires the token when configured.
     let requires_token = if security.allow_lan && is_local_peer != Some(true) {
         path != "/heartbeat"
     } else {
-        is_sensitive_control_path(path)
+        !is_public_route(req.method(), path)
     };
     if requires_token
         && let Some(expected) = security.auth_token.as_deref()
@@ -1188,6 +1405,14 @@ async fn local_security_guard(
     }
 
     next.run(req).await
+}
+
+async fn root_redirect(State(state): State<AppState>) -> Redirect {
+    let encoded_url = urlencoding::encode(&state.base_url);
+    Redirect::temporary(&format!(
+        "https://web.stremio.com/#/?streamingServer={}",
+        encoded_url
+    ))
 }
 
 #[cfg(test)]
@@ -1201,6 +1426,12 @@ mod security_tests {
             .route("/heartbeat", get(|| async { "ok" }))
             .route("/settings", get(|| async { "secret" }))
             .route("/ftp/test.mp4", get(|| async { "ftp" }))
+            .route("/proxy/", get(|| async { "proxy" }))
+            .route("/subtitles.vtt", get(|| async { "WEBVTT" }))
+            .route(
+                "/{infoHash}/{fileIdx}/subtitles.vtt",
+                get(|| async { "WEBVTT" }),
+            )
             .layer(middleware::from_fn_with_state(
                 security,
                 local_security_guard,
@@ -1250,8 +1481,32 @@ mod security_tests {
         assert!(is_sensitive_control_path("/diagnostics/logs"));
         assert!(!is_sensitive_control_path("/abc123/0"));
         assert!(!is_sensitive_control_path("/subtitles.vtt"));
-        assert!(!is_sensitive_control_path("/subtitles.ass"));
         assert!(!is_sensitive_control_path("/subtitles.srt"));
+        assert!(!is_sensitive_control_path("/abc123/0/subtitles.vtt"));
+        assert!(!is_sensitive_control_path("/abc123/subtitles.ass"));
+        assert!(is_sensitive_control_path("/subtitlesTracks"));
+        assert!(is_sensitive_control_path("/opensubHash"));
+        assert!(is_sensitive_control_path("/device-info"));
+        assert!(is_sensitive_control_path("/local-addon/catalog/x.json"));
+        assert!(is_sensitive_control_path("/casting/transcode"));
+        assert!(is_sensitive_control_path("/abc/downloader/create"));
+        assert!(is_sensitive_control_path("/stats.json"));
+        assert!(!is_sensitive_control_path("/heartbeat"));
+    }
+
+    #[test]
+    fn same_origin_origin_check_blocks_cross_port_loopback() {
+        let same = HeaderValue::from_static("http://127.0.0.1:11470");
+        assert!(is_allowed_origin_for_host(&same, Some("127.0.0.1:11470")));
+        assert!(!is_allowed_origin_for_host(&same, Some("127.0.0.1:8080")));
+        let other_port = HeaderValue::from_static("http://localhost:8080");
+        assert!(!is_allowed_origin_for_host(
+            &other_port,
+            Some("127.0.0.1:11470")
+        ));
+        assert!(!is_allowed_origin_for_host(&same, None));
+        let stremio = HeaderValue::from_static("stremio://app");
+        assert!(is_allowed_origin_for_host(&stremio, None));
     }
 
     #[tokio::test]
@@ -1305,16 +1560,137 @@ mod security_tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(
-            app.oneshot(with_token).await.unwrap().status(),
+            app.clone().oneshot(with_token).await.unwrap().status(),
             StatusCode::OK
         );
-    }
-}
 
-async fn root_redirect(State(state): State<AppState>) -> Redirect {
-    let encoded_url = urlencoding::encode(&state.base_url);
-    Redirect::temporary(&format!(
-        "https://web.stremio.com/#/?streamingServer={}",
-        encoded_url
-    ))
+        let proxy_no_token = Request::builder()
+            .uri("/proxy/?d=https://example.com/master.m3u8")
+            .header(header::HOST, "127.0.0.1:11470")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(proxy_no_token).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let proxy_with_token = Request::builder()
+            .uri("/proxy/?d=https://example.com/master.m3u8")
+            .header(header::HOST, "127.0.0.1:11470")
+            .header("x-stremio-token", "secret-token")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(proxy_with_token)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let sub_no_token = Request::builder()
+            .uri("/subtitles.vtt?from=https://example.com/ar.vtt")
+            .header(header::HOST, "127.0.0.1:11470")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(sub_no_token).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let embedded_sub_no_token = Request::builder()
+            .uri("/0000000000000000000000000000000000000000/0/subtitles.vtt")
+            .header(header::HOST, "127.0.0.1:11470")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(embedded_sub_no_token)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Any route outside the explicit read-only allowlist is denied by
+        // default without a token, including routes added in the future.
+        for protected in [
+            "/list",
+            "/diagnostics/memory",
+            "/local-addon/manifest.json",
+            "/0000000000000000000000000000000000000000/create",
+            "/update/status",
+            "/00/subtitles.vtt",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(protected)
+                        .header(header::HOST, "127.0.0.1:11470")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "route {protected} must require the token"
+            );
+        }
+    }
+
+    #[test]
+    fn public_route_allowlist_is_read_only_and_strict() {
+        let get = axum::http::Method::GET;
+        let post = axum::http::Method::POST;
+        let hash = "0000000000000000000000000000000000000000";
+        assert!(is_public_route(&get, "/heartbeat"));
+        assert!(is_public_route(&get, "/subtitles.vtt"));
+        assert!(is_public_route(&get, "/subtitles.srt"));
+        assert!(is_public_route(&get, &format!("/{hash}/0")));
+        assert!(is_public_route(&get, &format!("/stream/{hash}/12")));
+        assert!(is_public_route(&get, &format!("/{hash}/0/subtitles.vtt")));
+        assert!(!is_public_route(&post, "/heartbeat"));
+        assert!(!is_public_route(&get, "/settings"));
+        assert!(!is_public_route(&get, "/list"));
+        assert!(!is_public_route(&get, "/proxy/?d=https://example.com"));
+        assert!(!is_public_route(&get, &format!("/{hash}/create")));
+        assert!(!is_public_route(&get, "/update/status"));
+        assert!(!is_public_route(&get, "/local-addon/manifest.json"));
+        assert!(!is_public_route(&get, "/diagnostics/logs"));
+        assert!(!is_public_route(&get, &format!("/{hash}/0/peers")));
+    }
+
+    #[test]
+    fn standalone_auth_token_is_persisted_with_stable_value() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = load_or_create_standalone_auth_token(dir.path()).expect("create token");
+        assert!(first.len() >= AUTH_TOKEN_MIN_BYTES);
+        let second = load_or_create_standalone_auth_token(dir.path()).expect("reload token");
+        assert_eq!(first, second);
+        let stored = std::fs::read_to_string(dir.path().join(STANDALONE_AUTH_TOKEN_FILE))
+            .expect("token file");
+        assert_eq!(stored.trim(), first);
+
+        // A malformed/too-short legacy token file is replaced safely.
+        std::fs::write(dir.path().join(STANDALONE_AUTH_TOKEN_FILE), "short")
+            .expect("write invalid token");
+        let regenerated =
+            load_or_create_standalone_auth_token(dir.path()).expect("regenerate token");
+        assert!(regenerated.len() >= AUTH_TOKEN_MIN_BYTES);
+        assert_ne!(regenerated, "short");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.path().join(STANDALONE_AUTH_TOKEN_FILE))
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
 }

@@ -1,11 +1,8 @@
-use crate::net_security::{self, DEFAULT_MAX_REDIRECTS, DEFAULT_REQUEST_TIMEOUT};
-use crate::state::AppState;
+use crate::net_security::{self, DEFAULT_MAX_REDIRECTS, DEFAULT_STREAM_READ_TIMEOUT};
 use axum::{
-    Router,
     extract::{Path, Query},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::any,
 };
 use reqwest::Method;
 use std::collections::HashMap;
@@ -26,10 +23,6 @@ const ALLOWED_CUSTOM_REQ_HEADERS: &[&str] = &[
 const ALLOWED_CUSTOM_RES_HEADERS: &[&str] =
     &["accept-ranges", "cache-control", "content-disposition"];
 
-pub fn router() -> Router<AppState> {
-    Router::new().route("/{*rest}", any(proxy_handler))
-}
-
 fn is_allowed_custom_req_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     ALLOWED_CUSTOM_REQ_HEADERS.contains(&lower.as_str())
@@ -40,8 +33,27 @@ fn is_allowed_custom_res_header(name: &str) -> bool {
     ALLOWED_CUSTOM_RES_HEADERS.contains(&lower.as_str())
 }
 
+pub async fn proxy_root_handler(
+    raw_query: axum::extract::RawQuery,
+    params: Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    method: Method,
+) -> impl IntoResponse {
+    proxy_request(String::new(), raw_query, params, headers, method).await
+}
+
 pub async fn proxy_handler(
     Path(rest): Path<String>,
+    raw_query: axum::extract::RawQuery,
+    params: Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    method: Method,
+) -> impl IntoResponse {
+    proxy_request(rest, raw_query, params, headers, method).await
+}
+
+async fn proxy_request(
+    rest: String,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
@@ -163,11 +175,11 @@ pub async fn proxy_handler(
         }
     }
 
-    let (response, final_url) = match net_security::safe_fetch_with_redirects(
+    let (response, final_url) = match net_security::safe_stream_with_redirects(
         method,
         url,
         upstream_headers,
-        DEFAULT_REQUEST_TIMEOUT,
+        DEFAULT_STREAM_READ_TIMEOUT,
         DEFAULT_MAX_REDIRECTS,
     )
     .await
@@ -320,5 +332,46 @@ mod tests {
         assert!(out.contains("/proxy/?"));
         assert!(out.contains("h=Referer%3Ahttps%3A%2F%2Fsite.example"));
         assert!(out.contains("https%3A%2F%2Fcdn.example.com%2Flive%2Fseg0.ts"));
+    }
+
+    #[tokio::test]
+    async fn rewritten_proxy_root_uri_matches_router_and_is_not_404() {
+        use axum::{Router, body::Body, http::Request, routing::any};
+        use tower::ServiceExt;
+
+        let uri = build_proxy_uri("http://127.0.0.1:9/blocked", &[]);
+        assert!(uri.starts_with("/proxy/?"));
+        let app: Router = Router::new()
+            .route("/proxy", any(proxy_root_handler))
+            .route("/proxy/", any(proxy_root_handler))
+            .route("/proxy/{*rest}", any(proxy_handler));
+        for test_uri in [
+            uri.as_str(),
+            "/proxy?d=http%3A%2F%2F127.0.0.1%3A9%2Fblocked",
+            "/proxy/d=http%3A%2F%2F127.0.0.1%3A9%2Fblocked/seg.ts",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(test_uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            // SSRF guard must reject loopback upstream (400/403), proving every
+            // proxy path form matched a handler instead of returning 404.
+            assert_ne!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "route returned 404 for {test_uri}"
+            );
+            assert!(
+                response.status().is_client_error(),
+                "expected 4xx SSRF rejection for {test_uri}, got {}",
+                response.status()
+            );
+        }
     }
 }

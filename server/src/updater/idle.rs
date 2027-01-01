@@ -2,6 +2,9 @@ use crate::{diagnostics, state::AppState};
 use std::collections::HashSet;
 
 pub async fn install_blockers(state: &AppState) -> Vec<String> {
+    // Drop abandoned archive/NZB sessions before deciding whether the server
+    // is idle; otherwise expired sessions would block idle-time updates forever.
+    let _ = state.prune_expired_sessions();
     let mut blockers = Vec::new();
 
     if diagnostics::logging::active_direct_streams() > 0 {

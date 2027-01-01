@@ -3,9 +3,16 @@ use enginefs::EngineFS;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 use crate::local_addon::LocalIndex;
+
+pub const ARCHIVE_SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+pub const NZB_SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+pub const MAX_ARCHIVE_SESSIONS: usize = 64;
+pub const MAX_NZB_SESSIONS: usize = 64;
+pub const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -37,6 +44,23 @@ impl AppState {
         } else {
             self.engine.clone()
         }
+    }
+
+    /// Removes expired archive/NZB sessions immediately. Callers should invoke
+    /// this periodically (the server runs a background reaper) so idle checks
+    /// are not pinned forever by abandoned sessions.
+    pub fn prune_expired_sessions(&self) -> usize {
+        let archives = retain_fresh_sessions(
+            &self.archive_cache,
+            |session| session.created,
+            ARCHIVE_SESSION_TTL,
+        );
+        let nzbs = retain_fresh_sessions(
+            &self.nzb_sessions,
+            |session| session.created,
+            NZB_SESSION_TTL,
+        );
+        archives + nzbs
     }
 
     #[allow(unused)]
@@ -107,15 +131,15 @@ impl AppState {
     }
 
     pub async fn save_settings(&self) -> anyhow::Result<()> {
-        let settings = self.settings.read().await;
-        let json = serde_json::to_string_pretty(&*settings)?;
+        let settings = self.settings.read().await.clone();
+        let json = serialize_settings_for_disk(&self.settings_path, &settings)?;
 
         // Ensure parent directory exists
         if let Some(parent) = self.settings_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        tokio::fs::write(&self.settings_path, json).await?;
+        write_settings_file(&self.settings_path, json).await?;
         tracing::info!("Settings saved to {:?}", self.settings_path);
         Ok(())
     }
@@ -141,6 +165,8 @@ impl AppState {
             }
             if settings.bt_max_connections == 0
                 || settings.bt_max_connections
+                    == enginefs::backend::LEGACY_DEFAULT_BT_MAX_CONNECTIONS
+                || settings.bt_max_connections
                     >= enginefs::backend::LEGACY_UNLIMITED_BT_MAX_CONNECTIONS
             {
                 tracing::info!(
@@ -150,12 +176,32 @@ impl AppState {
                 );
                 settings.bt_max_connections = enginefs::backend::DEFAULT_BT_MAX_CONNECTIONS;
             }
+            migrate_proxy_password_from_disk(&settings_path, &mut settings);
             return settings;
         }
 
         tracing::info!("Using default settings");
         defaults.clone()
     }
+}
+
+fn retain_fresh_sessions<K, V>(
+    map: &dashmap::DashMap<K, V>,
+    created_at: impl Fn(&V) -> Instant,
+    ttl: Duration,
+) -> usize
+where
+    K: Eq + std::hash::Hash,
+{
+    let mut removed = 0usize;
+    map.retain(|_, session| {
+        let fresh = created_at(session).elapsed() < ttl;
+        if !fresh {
+            removed += 1;
+        }
+        fresh
+    });
+    removed
 }
 
 /// Wrapper for TrackerStorage that bridges sync trait with async AppState
@@ -231,14 +277,15 @@ impl enginefs::TrackerStorage for TrackerStorageBridge {
             let mut guard = settings.write().await;
             guard.cached_trackers = trackers;
             guard.trackers_last_updated = timestamp;
-            let json = match serde_json::to_string_pretty(&*guard) {
+            let snapshot = guard.clone();
+            drop(guard);
+            let json = match serialize_settings_for_disk(&settings_path, &snapshot) {
                 Ok(j) => j,
                 Err(e) => {
                     tracing::error!("Failed to serialize settings: {}", e);
                     return;
                 }
             };
-            drop(guard);
 
             // Ensure parent directory exists
             if let Some(parent) = settings_path.parent()
@@ -248,11 +295,250 @@ impl enginefs::TrackerStorage for TrackerStorageBridge {
                 return;
             }
 
-            if let Err(e) = tokio::fs::write(&settings_path, json).await {
+            if let Err(e) = write_settings_file(&settings_path, json).await {
                 tracing::error!("Failed to save settings after tracker update: {}", e);
             } else {
                 tracing::debug!("Saved cached trackers to settings");
             }
         });
+    }
+}
+
+/// Writes settings with owner-only permissions and an atomic replace so proxy
+/// credentials are not world-readable or left half-written after a crash.
+async fn write_settings_file(path: &std::path::Path, json: String) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write;
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let tmp = parent.join(format!(
+            ".{}.{}.tmp",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("settings"),
+            uuid::Uuid::new_v4()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        if let Err(error) = file
+            .write_all(json.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+        drop(file);
+        if let Err(error) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+fn proxy_password_account(settings_path: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical =
+        std::fs::canonicalize(settings_path).unwrap_or_else(|_| settings_path.to_path_buf());
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    format!("bt-proxy-password-{}", &hex::encode(digest)[..16])
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn keyring_store_proxy_password(
+    settings_path: &std::path::Path,
+    password: &str,
+) -> Result<(), String> {
+    let account = proxy_password_account(settings_path);
+    let entry =
+        keyring::Entry::new("stremio-stream-server", &account).map_err(|err| err.to_string())?;
+    if password.is_empty() {
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
+    } else {
+        entry.set_password(password).map_err(|err| err.to_string())
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn keyring_store_proxy_password(
+    _settings_path: &std::path::Path,
+    _password: &str,
+) -> Result<(), String> {
+    Err("OS keyring is not enabled on this platform".to_string())
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn keyring_load_proxy_password(settings_path: &std::path::Path) -> Option<String> {
+    let account = proxy_password_account(settings_path);
+    let entry = keyring::Entry::new("stremio-stream-server", &account).ok()?;
+    entry.get_password().ok().filter(|value| !value.is_empty())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn keyring_load_proxy_password(_settings_path: &std::path::Path) -> Option<String> {
+    None
+}
+
+fn serialize_settings_with_backend<F>(
+    settings: &ServerSettings,
+    store_password: F,
+) -> anyhow::Result<String>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
+    let mut on_disk = settings.clone();
+    match store_password(&settings.bt_proxy_password) {
+        Ok(()) => {
+            on_disk.bt_proxy_password.clear();
+        }
+        Err(err) => {
+            if !settings.bt_proxy_password.is_empty() {
+                tracing::warn!(
+                    error = %err,
+                    "OS keyring unavailable; keeping btProxyPassword in owner-only settings.json"
+                );
+            }
+        }
+    }
+    Ok(serde_json::to_string_pretty(&on_disk)?)
+}
+
+fn serialize_settings_for_disk(
+    settings_path: &std::path::Path,
+    settings: &ServerSettings,
+) -> anyhow::Result<String> {
+    serialize_settings_with_backend(settings, |password| {
+        keyring_store_proxy_password(settings_path, password)
+    })
+}
+
+fn migrate_proxy_password_from_disk(
+    settings_path: &std::path::Path,
+    settings: &mut ServerSettings,
+) {
+    if !settings.bt_proxy_password.is_empty() {
+        match keyring_store_proxy_password(settings_path, &settings.bt_proxy_password) {
+            Ok(()) => {
+                let mut scrubbed = settings.clone();
+                scrubbed.bt_proxy_password.clear();
+                if let Ok(json) = serde_json::to_string_pretty(&scrubbed)
+                    && let Err(err) = write_settings_file_sync(settings_path, json)
+                {
+                    tracing::warn!(
+                        error = %err,
+                        "migrated btProxyPassword to keyring but failed to scrub settings.json"
+                    );
+                } else {
+                    tracing::info!("migrated btProxyPassword from settings.json to OS keyring");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "could not migrate btProxyPassword to OS keyring; retaining settings.json copy"
+                );
+            }
+        }
+    } else if let Some(password) = keyring_load_proxy_password(settings_path) {
+        settings.bt_proxy_password = password;
+    }
+}
+
+fn write_settings_file_sync(path: &std::path::Path, json: String) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("settings"),
+        uuid::Uuid::new_v4()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    if let Err(error) = file
+        .write_all(json.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    drop(file);
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serialize_settings_redacts_proxy_password_when_keyring_succeeds() {
+        let settings = ServerSettings {
+            bt_proxy_password: "super-secret-password".to_string(),
+            ..Default::default()
+        };
+
+        let json = serialize_settings_with_backend(&settings, |pw| {
+            assert_eq!(pw, "super-secret-password");
+            Ok(())
+        })
+        .expect("serialize settings");
+        assert!(!json.contains("super-secret-password"));
+    }
+
+    #[test]
+    fn serialize_settings_retains_proxy_password_when_keyring_unavailable() {
+        let settings = ServerSettings {
+            bt_proxy_password: "fallback-password".to_string(),
+            ..Default::default()
+        };
+
+        let json = serialize_settings_with_backend(&settings, |_| Err("locked".to_string()))
+            .expect("serialize settings");
+        assert!(json.contains("fallback-password"));
+    }
+
+    #[test]
+    fn retain_fresh_sessions_prunes_only_expired_entries() {
+        struct Entry {
+            created: Instant,
+        }
+        let map = dashmap::DashMap::new();
+        let now = Instant::now();
+        map.insert("fresh", Entry { created: now });
+        map.insert(
+            "expired",
+            Entry {
+                created: now - Duration::from_secs(10),
+            },
+        );
+        assert_eq!(
+            retain_fresh_sessions(&map, |entry| entry.created, Duration::from_secs(5)),
+            1
+        );
+        assert!(map.contains_key("fresh"));
+        assert!(!map.contains_key("expired"));
+        assert_eq!(map.len(), 1);
     }
 }

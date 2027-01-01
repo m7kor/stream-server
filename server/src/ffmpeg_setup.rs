@@ -3,12 +3,48 @@ use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+use std::time::Duration;
 use tracing::{error, info, warn};
 
 const JELLYFIN_FFMPEG_DIR_URL: &str =
     "https://repo.jellyfin.org/files/ffmpeg/windows/latest-7.x/win64/";
 const POINTER_URL: &str =
     "https://repo.jellyfin.org/files/ffmpeg/windows/latest-7.x/win64/win64-clang-gpl.txt";
+const MAX_POINTER_BYTES: usize = 64 * 1024;
+const MAX_CHECKSUM_BYTES: usize = 4 * 1024;
+const MAX_FFMPEG_ZIP_BYTES: usize = 512 * 1024 * 1024;
+
+static FFMPEG_BIN_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Returns the ffmpeg executable to spawn. Prefers a discovered/managed binary
+/// instead of mutating the process-wide PATH (unsafe in a multi-threaded app).
+pub fn ffmpeg_binary() -> PathBuf {
+    tool_binary("ffmpeg")
+}
+
+/// Returns the ffprobe executable to spawn.
+pub fn ffprobe_binary() -> PathBuf {
+    tool_binary("ffprobe")
+}
+
+fn tool_binary(name: &str) -> PathBuf {
+    if let Some(dir) = FFMPEG_BIN_DIR.get() {
+        let candidate = if cfg!(windows) {
+            dir.join(format!("{name}.exe"))
+        } else {
+            dir.join(name)
+        };
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn remember_bin_dir(bin_dir: &Path) {
+    let _ = FFMPEG_BIN_DIR.set(bin_dir.to_path_buf());
+}
 
 #[derive(Debug)]
 pub struct MissingFfmpegError {
@@ -58,10 +94,10 @@ pub async fn setup_ffmpeg() -> Result<()> {
         let bin_dir = install_dir.join("bin");
         if ffmpeg_tools_exist(&bin_dir) {
             info!(
-                "FFmpeg binaries found in {:?}, valid but not in PATH. Adding to PATH.",
+                "FFmpeg binaries found in {:?}, registering managed binary path.",
                 bin_dir
             );
-            add_to_path(&bin_dir);
+            remember_bin_dir(&bin_dir);
             return Ok(());
         }
     }
@@ -76,7 +112,7 @@ pub async fn setup_ffmpeg() -> Result<()> {
     match download_and_install(&install_dir).await {
         Ok(_) => {
             info!("FFmpeg installed successfully to {:?}", install_dir);
-            add_to_path(&bin_dir);
+            remember_bin_dir(&bin_dir);
             Ok(())
         }
         Err(e) => {
@@ -175,12 +211,18 @@ fn ensure_writable_dir(dir: &Path) -> Result<()> {
 }
 
 pub fn ffmpeg_tools_available() -> bool {
-    command_available("ffmpeg") && command_available("ffprobe")
+    command_available(&ffmpeg_binary()) && command_available(&ffprobe_binary())
 }
 
-fn command_available(command: &str) -> bool {
-    Command::new(command)
-        .arg("-version")
+fn command_available(command: &Path) -> bool {
+    let mut cmd = Command::new(command);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.arg("-version")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -192,10 +234,17 @@ fn ffmpeg_tools_exist(bin_dir: &Path) -> bool {
 
 async fn download_and_install(install_dir: &Path) -> Result<()> {
     let temp_dir = tempfile::Builder::new().prefix("ffmpeg_dl").tempdir()?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(300))
+        .build()?;
 
     info!("Fetching Jellyfin FFmpeg pointer from {}...", POINTER_URL);
-    let pointer_response = reqwest::get(POINTER_URL).await?.error_for_status()?;
-    let pointer_text = pointer_response.text().await?;
+    let pointer_response = client.get(POINTER_URL).send().await?.error_for_status()?;
+    let pointer_bytes = crate::net_security::read_body_limited(pointer_response, MAX_POINTER_BYTES)
+        .await
+        .map_err(|err| anyhow::anyhow!(err.message))?;
+    let pointer_text = String::from_utf8_lossy(&pointer_bytes);
     let zip_filename = pointer_text.trim();
     if zip_filename.is_empty()
         || !zip_filename.ends_with(".zip")
@@ -214,14 +263,17 @@ async fn download_and_install(install_dir: &Path) -> Result<()> {
     let zip_path = temp_dir.path().join("ffmpeg.zip");
 
     info!("Downloading Jellyfin FFmpeg from {}...", zip_url);
-    let sha_body = reqwest::get(&sha_url)
+    let sha_response = client
+        .get(&sha_url)
+        .send()
         .await
         .with_context(|| format!("Failed to fetch FFmpeg checksum from {sha_url}"))?
         .error_for_status()
-        .context("FFmpeg checksum file unavailable; refusing unverified binary download")?
-        .text()
+        .context("FFmpeg checksum file unavailable; refusing unverified binary download")?;
+    let sha_bytes = crate::net_security::read_body_limited(sha_response, MAX_CHECKSUM_BYTES)
         .await
-        .context("Failed to read FFmpeg checksum file")?;
+        .map_err(|err| anyhow::anyhow!(err.message))?;
+    let sha_body = String::from_utf8_lossy(&sha_bytes);
     let expected_sha256 = sha_body
         .split_whitespace()
         .next()
@@ -229,17 +281,17 @@ async fn download_and_install(install_dir: &Path) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("Invalid SHA-256 checksum manifest for {zip_filename}"))?
         .to_ascii_lowercase();
 
-    download_file(&zip_url, &zip_path)
+    let zip_bytes = download_file(&client, &zip_url, MAX_FFMPEG_ZIP_BYTES)
         .await
         .context("Failed to download zip")?;
 
-    let zip_bytes = std::fs::read(&zip_path)?;
     if !crate::net_security::verify_bytes_sha256(&zip_bytes, &expected_sha256) {
-        let _ = std::fs::remove_file(&zip_path);
         return Err(anyhow::anyhow!(
             "SHA-256 verification failed for {zip_filename}; aborting FFmpeg install"
         ));
     }
+    std::fs::write(&zip_path, &zip_bytes)?;
+    drop(zip_bytes);
 
     info!("Extracting...");
     extract_ffmpeg(&zip_path, install_dir)?;
@@ -247,11 +299,12 @@ async fn download_and_install(install_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn download_file(url: &str, target_path: &Path) -> Result<()> {
-    let response = reqwest::get(url).await?.error_for_status()?;
-    let content = response.bytes().await?;
-    std::fs::write(target_path, content)?;
-    Ok(())
+async fn download_file(client: &reqwest::Client, url: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    let response = client.get(url).send().await?.error_for_status()?;
+    let bytes = crate::net_security::read_body_limited(response, max_bytes)
+        .await
+        .map_err(|err| anyhow::anyhow!(err.message))?;
+    Ok(bytes)
 }
 
 fn extract_ffmpeg(zip_path: &Path, target_dir: &Path) -> Result<()> {
@@ -263,11 +316,15 @@ fn extract_ffmpeg(zip_path: &Path, target_dir: &Path) -> Result<()> {
     let mut extracted_ffmpeg = false;
     let mut extracted_ffprobe = false;
 
+    const MAX_FFMPEG_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
-        let name = file.name().to_owned();
-
-        let path = Path::new(&name);
+        if file.is_symlink() || !file.is_file() {
+            continue;
+        }
+        let Some(path) = file.enclosed_name() else {
+            continue;
+        };
         if let Some(file_name) = path.file_name() {
             let file_name_str = file_name.to_string_lossy();
 
@@ -279,11 +336,22 @@ fn extract_ffmpeg(zip_path: &Path, target_dir: &Path) -> Result<()> {
             // Or if it was inside a bin/ directory in the archive
             let is_in_bin = path.components().any(|c| c.as_os_str() == "bin");
 
-            if (is_target_file || is_in_bin) && !file.is_dir() {
+            if is_target_file || is_in_bin {
                 let dest_path = target_dir.join("bin").join(file_name);
-                std::fs::create_dir_all(dest_path.parent().unwrap())?;
+                if let Some(parent) = dest_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
                 let mut outfile = std::fs::File::create(&dest_path)?;
-                std::io::copy(&mut file, &mut outfile)?;
+                let mut limited = std::io::Read::take(&mut file, MAX_FFMPEG_ENTRY_BYTES + 1);
+                let copied = std::io::copy(&mut limited, &mut outfile)?;
+                if copied > MAX_FFMPEG_ENTRY_BYTES {
+                    drop(outfile);
+                    let _ = std::fs::remove_file(&dest_path);
+                    anyhow::bail!(
+                        "FFmpeg archive entry {} exceeds maximum allowed size",
+                        file_name_str
+                    );
+                }
 
                 if file_name_str == "ffmpeg.exe" {
                     extracted_ffmpeg = true;
@@ -302,25 +370,6 @@ fn extract_ffmpeg(zip_path: &Path, target_dir: &Path) -> Result<()> {
             extracted_ffmpeg,
             extracted_ffprobe
         ))
-    }
-}
-
-fn add_to_path(path: &Path) {
-    let new_path_os = path.as_os_str();
-    if let Ok(current_path) = std::env::var("PATH") {
-        // Simple append, better join management would be nice but this suffices
-        let mut paths = std::env::split_paths(&current_path).collect::<Vec<_>>();
-        paths.push(path.to_path_buf());
-        if let Ok(new_path) = std::env::join_paths(paths) {
-            unsafe {
-                std::env::set_var("PATH", new_path);
-            }
-            info!("Added {:?} to process PATH", path);
-        }
-    } else {
-        unsafe {
-            std::env::set_var("PATH", new_path_os);
-        }
     }
 }
 

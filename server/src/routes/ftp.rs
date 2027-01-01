@@ -1,4 +1,4 @@
-use crate::net_security::{self, DEFAULT_MAX_REDIRECTS, DEFAULT_REQUEST_TIMEOUT};
+use crate::net_security::{self, DEFAULT_MAX_REDIRECTS, DEFAULT_STREAM_READ_TIMEOUT};
 use crate::routes::compat;
 use crate::state::AppState;
 use axum::{
@@ -37,16 +37,29 @@ async fn ftp_unsupported() -> Response {
     compat::unsupported("FTP create/session compatibility routes")
 }
 
+const MAX_LZ_PARAM_BYTES: usize = 256 * 1024;
+const MAX_LZ_JSON_CHARS: usize = 2 * 1024 * 1024;
+
 async fn stream_ftp(Path(filename): Path<String>, Query(params): Query<FtpQuery>) -> Response {
     let lz_data = match params.lz {
         Some(lz) => lz,
         None => return (StatusCode::BAD_REQUEST, "Missing lz parameter").into_response(),
     };
+    if lz_data.len() > MAX_LZ_PARAM_BYTES {
+        return (StatusCode::BAD_REQUEST, "lz payload is too large").into_response();
+    }
 
     let utf16_data = match lz_str::decompress_from_encoded_uri_component(&lz_data) {
         Some(s) => s,
         None => return (StatusCode::BAD_REQUEST, "Failed to decompress lz data").into_response(),
     };
+    if utf16_data.len() > MAX_LZ_JSON_CHARS {
+        return (
+            StatusCode::BAD_REQUEST,
+            "decompressed lz payload is too large",
+        )
+            .into_response();
+    }
     let json_str = match String::from_utf16(&utf16_data) {
         Ok(s) => s,
         Err(_) => return (StatusCode::BAD_REQUEST, "Invalid UTF-16 in lz data").into_response(),
@@ -79,11 +92,11 @@ async fn stream_ftp(Path(filename): Path<String>, Query(params): Query<FtpQuery>
 }
 
 async fn stream_http(url: url::Url, filename: &str) -> Response {
-    let (response, _) = match net_security::safe_fetch_with_redirects(
+    let (response, _) = match net_security::safe_stream_with_redirects(
         Method::GET,
         url,
         HeaderMap::new(),
-        DEFAULT_REQUEST_TIMEOUT,
+        DEFAULT_STREAM_READ_TIMEOUT,
         DEFAULT_MAX_REDIRECTS,
     )
     .await
@@ -130,7 +143,23 @@ async fn stream_http(url: url::Url, filename: &str) -> Response {
 async fn stream_via_curl(url: &str, filename: &str) -> Response {
     use tokio_util::io::ReaderStream;
 
+    static FTP_SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let slots = FTP_SLOTS.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+    let Ok(permit) = slots.clone().try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many concurrent FTP streams",
+        )
+            .into_response();
+    };
+
     let mut cmd = tokio::process::Command::new("curl");
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.kill_on_drop(true)
         .args([
             "-sS",
@@ -138,7 +167,11 @@ async fn stream_via_curl(url: &str, filename: &str) -> Response {
             "=ftp,ftps",
             "--proto-redir",
             "=ftp,ftps",
-            "--max-time",
+            "--connect-timeout",
+            "15",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
             "30",
             "--",
             url,
@@ -163,7 +196,8 @@ async fn stream_via_curl(url: &str, filename: &str) -> Response {
         None => return (StatusCode::INTERNAL_SERVER_ERROR, "No stdout").into_response(),
     };
 
-    let stream = ReaderStream::new(net_security::ChildStdoutReader::new(child, stdout));
+    let stream =
+        ReaderStream::new(net_security::ChildStdoutReader::new(child, stdout).with_permit(permit));
     let content_type = mime_guess::from_path(filename)
         .first_or_octet_stream()
         .to_string();

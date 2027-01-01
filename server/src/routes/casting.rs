@@ -128,6 +128,11 @@ pub async fn transcode(
     args.push("pipe:1".to_string());
 
     let mut cmd = Command::new(crate::ffmpeg_setup::ffmpeg_binary());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.kill_on_drop(true)
         .args(&args)
         .stdout(Stdio::piped())

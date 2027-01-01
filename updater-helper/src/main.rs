@@ -316,7 +316,14 @@ fn replace_file(asset: &ApplyAsset, backup_dir: &Path, index: usize) -> Result<O
 fn restart_server(command: &[String]) -> Result<()> {
     let exe = &command[0];
     let args = &command[1..];
-    Command::new(exe)
+    let mut command = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
         .args(args)
         .spawn()
         .with_context(|| format!("failed to restart {}", exe))?;
@@ -328,7 +335,13 @@ fn restart_server(command: &[String]) -> Result<()> {
 fn launch_msi_elevated(msi: &Path) -> Result<()> {
     let quoted = msi.display().to_string().replace('\'', "''");
     let arg_list = format!("'/i', '{}'", quoted);
-    Command::new("powershell")
+    let mut command = Command::new("powershell");
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
         .args([
             "-NoProfile",
             "-ExecutionPolicy",

@@ -55,9 +55,13 @@ fn catalog_id_for_type(type_: &str) -> Option<&'static str> {
     }
 }
 
-fn parse_catalog_extra(extra: Option<&str>) -> (usize, Option<String>) {
+const DEFAULT_CATALOG_LIMIT: usize = 100;
+const MAX_CATALOG_LIMIT: usize = 500;
+
+fn parse_catalog_extra(extra: Option<&str>) -> (usize, Option<String>, usize) {
     let mut skip = 0usize;
     let mut search: Option<String> = None;
+    let mut limit = DEFAULT_CATALOG_LIMIT;
     if let Some(extra) = extra {
         for pair in extra.split('&') {
             let Some((key, value)) = pair.split_once('=') else {
@@ -70,6 +74,12 @@ fn parse_catalog_extra(extra: Option<&str>) -> (usize, Option<String>) {
                 "skip" => {
                     skip = value.parse::<usize>().unwrap_or(0).min(10_000);
                 }
+                "limit" => {
+                    limit = value
+                        .parse::<usize>()
+                        .unwrap_or(DEFAULT_CATALOG_LIMIT)
+                        .clamp(1, MAX_CATALOG_LIMIT);
+                }
                 "search" => {
                     let trimmed = value.trim();
                     if !trimmed.is_empty() {
@@ -80,7 +90,7 @@ fn parse_catalog_extra(extra: Option<&str>) -> (usize, Option<String>) {
             }
         }
     }
-    (skip, search)
+    (skip, search, limit)
 }
 
 fn _handle_catalog(
@@ -92,50 +102,59 @@ fn _handle_catalog(
     if catalog_id_for_type(&type_) != Some(id.as_str()) && id != "local" {
         return Json(json!({ "metas": [] }));
     }
-    let (skip, search) = parse_catalog_extra(extra.as_deref());
-    let items = state
-        .local_index
-        .items
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut metas: Vec<Value> = items
-        .values()
-        .flatten()
-        .filter(|item| item.metadata.type_ == type_)
-        .filter(|item| match &search {
-            Some(search) => item
-                .metadata
+    let (skip, search, limit) = parse_catalog_extra(extra.as_deref());
+    // Snapshot only type-matching entries while holding the index read lock,
+    // then do search, dedupe, sorting and pagination after releasing it.
+    let mut candidates: Vec<crate::local_addon::index::IndexItem> = {
+        let items = state
+            .local_index
+            .items
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        items
+            .values()
+            .flatten()
+            .filter(|item| item.metadata.type_ == type_)
+            .cloned()
+            .collect()
+    };
+    if let Some(search) = search.as_deref() {
+        candidates.retain(|item| {
+            item.metadata
                 .name
                 .as_deref()
                 .unwrap_or_default()
                 .to_ascii_lowercase()
-                .contains(search),
-            None => true,
-        })
-        // De-duplicate by IMDB ID
-        .fold(std::collections::HashMap::new(), |mut acc, item| {
-            let key = item.imdb_id.clone().unwrap_or_else(|| item.path.clone());
-            acc.entry(key).or_insert(item);
-            acc
-        })
-        .into_values()
-        .map(|item| {
-            json!({
-                "id": item.id.clone(),
-                "type": item.metadata.type_,
-                "name": item.metadata.name.clone().unwrap_or("Unknown".to_string()),
-                "poster": null, // In future: fetch from Cinemeta if imdb_id exists
-                "description": format!("Local file: {}", item.path),
-            })
-        })
-        .collect();
-    metas.sort_by(|left, right| {
-        left.get("id")
-            .and_then(Value::as_str)
-            .cmp(&right.get("id").and_then(Value::as_str))
+                .contains(search)
+        });
+    }
+    candidates.sort_by(|left, right| {
+        left.id
+            .cmp(&right.id)
+            .then_with(|| left.path.cmp(&right.path))
     });
-    if skip > 0 {
-        metas = metas.into_iter().skip(skip).collect();
+    let mut seen = std::collections::HashSet::with_capacity(candidates.len());
+    let mut skipped = 0usize;
+    let mut metas = Vec::with_capacity(limit.min(candidates.len()));
+    for item in candidates {
+        let key = item.imdb_id.clone().unwrap_or_else(|| item.path.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        if skipped < skip {
+            skipped += 1;
+            continue;
+        }
+        if metas.len() >= limit {
+            break;
+        }
+        metas.push(json!({
+            "id": item.id,
+            "type": item.metadata.type_,
+            "name": item.metadata.name.unwrap_or_else(|| "Unknown".to_string()),
+            "poster": null, // In future: fetch from Cinemeta if imdb_id exists
+            "description": format!("Local file: {}", item.path),
+        }));
     }
 
     Json(json!({ "metas": metas }))
@@ -338,4 +357,23 @@ async fn handle_stream(
     }
 
     Json(json!({ "streams": [] }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_catalog_extra;
+
+    #[test]
+    fn catalog_extra_parses_search_skip_and_bounded_limit() {
+        assert_eq!(parse_catalog_extra(None), (0, None, 100));
+        assert_eq!(
+            parse_catalog_extra(Some("skip=12&limit=25&search=matrix")),
+            (12, Some("matrix".to_owned()), 25)
+        );
+        assert_eq!(
+            parse_catalog_extra(Some("limit=0&skip=999999")),
+            (10_000, None, 1)
+        );
+        assert_eq!(parse_catalog_extra(Some("limit=99999")), (0, None, 500));
+    }
 }

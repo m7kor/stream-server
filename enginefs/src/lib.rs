@@ -3,7 +3,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::debug;
@@ -36,7 +36,7 @@ use crate::backend::{
     TorrentHandle, TorrentSource,
 };
 
-const INACTIVE_TORRENT_REMOVE_TIMEOUT: Duration = Duration::from_secs(300); // 5 minutes
+const INACTIVE_TORRENT_REMOVE_TIMEOUT: Duration = Duration::from_secs(90);
 const INACTIVE_TORRENT_PAUSE_GRACE: Duration = Duration::from_secs(15);
 const HLS_PLAYBACK_LEASE_TTL: Duration = Duration::from_secs(300);
 const LIBTORRENT_HLS_PLAYBACK_LEASE_TTL: Duration = Duration::from_secs(15);
@@ -92,8 +92,6 @@ pub struct BackendEngineFS<B: TorrentBackend> {
     priority_generation: Arc<AtomicU64>,
     /// Optional disk cache for persisting completed files
     disk_cache: Option<Arc<disk_cache::DiskCacheManager>>,
-    /// When false, torrents are paused once their download completes.
-    seeding_enabled: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -213,7 +211,6 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
             active_multifile_files: Arc::new(RwLock::new(HashMap::new())),
             priority_generation: Arc::new(AtomicU64::new(0)),
             disk_cache: None,
-            seeding_enabled: Arc::new(AtomicBool::new(true)),
         };
 
         let engines_clone = engines.clone();
@@ -223,13 +220,11 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         let active_file_clone = efs.active_file.clone();
         let active_playback_leases_clone = efs.active_playback_leases.clone();
         let active_multifile_files_clone = efs.active_multifile_files.clone();
-        let seeding_flag = efs.seeding_enabled.clone();
         tokio::spawn(async move {
             loop {
-                // Run fairly frequently so seeding stops promptly after the
-                // user disables it; torrent removal is still gated by the much
-                // longer inactivity timeout below, so this only changes how
-                // quickly the seeding-disabled pause reacts.
+                // Run frequently so idle torrents pause promptly after the
+                // last stream ends; torrent removal is still gated by the
+                // longer inactivity timeout below.
                 tokio::time::sleep(Duration::from_secs(15)).await;
                 let mut to_remove = Vec::new();
                 let now = now_secs();
@@ -463,10 +458,10 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
                     }
                 }
 
-                // Stop all torrent activity when seeding is disabled and no
-                // playback is active. A later playback request resumes the
-                // torrent before making its requested file wanted.
-                if !seeding_flag.load(Ordering::Relaxed) {
+                // Stop all torrent activity when no playback is active.
+                // A later playback request resumes the torrent before making
+                // its requested file wanted.
+                {
                     let read = engines_clone.read().await;
                     for (hash, engine) in read.iter() {
                         if engine.handle.manages_playback_lifecycle() {
@@ -752,7 +747,7 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
             is_multifile = engine.handle.file_count().await > 1;
 
             // Any new playback activity must resume a torrent that was paused
-            // by the idle seeding-disabled policy.
+            // by the idle policy.
             if let Err(err) = engine.handle.resume_torrent().await {
                 tracing::warn!(
                     info_hash = %info_hash,
@@ -1147,9 +1142,8 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         );
     }
 
-    /// Promptly pause an idle torrent shortly after the last stream on it ends
-    /// when seeding is disabled. A later playback request resumes it before
-    /// selecting the requested file.
+    /// Promptly pause an idle torrent shortly after the last stream on it ends.
+    /// A later playback request resumes it before selecting the requested file.
     fn schedule_torrent_pause(&self, info_hash: String) {
         // Dropping a Tokio JoinHandle detaches the task instead of cancelling it.
         drop(self.schedule_torrent_pause_after(info_hash, INACTIVE_TORRENT_PAUSE_GRACE));
@@ -1165,14 +1159,9 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         let active_file_streams = self.active_file_streams.clone();
         let active_playback_leases = self.active_playback_leases.clone();
         let active_multifile_files = self.active_multifile_files.clone();
-        let seeding_enabled = self.seeding_enabled.clone();
 
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-
-            if seeding_enabled.load(Ordering::Relaxed) {
-                return;
-            }
 
             let hash_active = {
                 let streams = active_streams.read().await;
@@ -1418,7 +1407,7 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
 impl BackendEngineFS<LibrqbitBackend> {
     pub async fn new(
         root_dir: std::path::PathBuf,
-        _cache_config: EngineCacheConfig,
+        _cache_config: crate::backend::priorities::EngineCacheConfig,
     ) -> Result<Self> {
         let download_dir = root_dir.join("rqbit-downloads");
         let (backend, restored) = LibrqbitBackend::new(download_dir.clone()).await?;
@@ -1500,41 +1489,6 @@ impl BackendEngineFS<LibtorrentBackend> {
         self.backend.update_session_settings(profile, privacy).await;
     }
 
-    pub fn set_seeding_enabled(&self, enabled: bool) {
-        self.seeding_enabled.store(enabled, Ordering::Relaxed);
-        self.backend.set_seeding_enabled(enabled);
-        tracing::info!(seeding_enabled = enabled, "Seeding policy updated");
-
-        // When seeding is turned back on, resume torrents the seeding-disabled
-        // policy had paused so they can seed again. Turning seeding off is
-        // handled lazily by the periodic loop / schedule_torrent_pause.
-        if enabled {
-            let engines = self.engines.clone();
-            tokio::spawn(async move {
-                let read = engines.read().await;
-                for engine in read.values() {
-                    if engine.handle.manages_playback_lifecycle() {
-                        continue;
-                    }
-                    if engine.idle_paused.swap(false, Ordering::Relaxed)
-                        && let Err(err) = engine.handle.resume_torrent().await
-                    {
-                        tracing::warn!(
-                            info_hash = %engine.info_hash,
-                            error = %err,
-                            "Failed to resume torrent after re-enabling seeding"
-                        );
-                        engine.idle_paused.store(true, Ordering::Relaxed);
-                    }
-                }
-            });
-        }
-    }
-
-    pub fn seeding_enabled(&self) -> bool {
-        self.seeding_enabled.load(Ordering::Relaxed)
-    }
-
     /// Mark the torrent as active without pausing other active torrents.
     pub async fn focus_torrent(&self, target_info_hash: &str) {
         if self
@@ -1545,15 +1499,14 @@ impl BackendEngineFS<LibtorrentBackend> {
             return;
         }
         self.backend.set_streaming_mode(true).await;
-        // focus_torrent resumes the torrent and reannounces to the swarm. Only
-        // do that when the torrent still needs the swarm (not finished) or when
-        // seeding is enabled. A finished torrent with seeding disabled is served
-        // from disk and must stay paused so it is not re-seeded.
+        // focus_torrent resumes the torrent and reannounces to the swarm only
+        // while the torrent still needs data. Finished torrents are served
+        // from disk and stay paused, so they never seed.
         let needs_swarm = match self.get_engine(&target_info_hash.to_lowercase()).await {
             Some(engine) => !engine.handle.is_finished().await,
             None => false,
         };
-        if needs_swarm || self.seeding_enabled.load(Ordering::Relaxed) {
+        if needs_swarm {
             self.backend.focus_torrent(target_info_hash).await;
         }
     }
@@ -1964,7 +1917,6 @@ mod tests {
     #[tokio::test]
     async fn idle_pause_skips_active_multifile_selection() {
         let (enginefs, counters) = test_enginefs_with_file_count(3);
-        enginefs.seeding_enabled.store(false, Ordering::Relaxed);
 
         enginefs.on_stream_start(TEST_HASH, 1).await;
         {
@@ -1982,7 +1934,6 @@ mod tests {
     #[tokio::test]
     async fn idle_pause_runs_when_no_activity_remains() {
         let (enginefs, counters) = test_enginefs_with_file_count(3);
-        enginefs.seeding_enabled.store(false, Ordering::Relaxed);
 
         enginefs
             .schedule_torrent_pause_after(TEST_HASH.to_string(), Duration::from_millis(10))
@@ -1995,7 +1946,6 @@ mod tests {
     #[tokio::test]
     async fn idle_pause_skips_torrent_awaiting_metadata() {
         let (enginefs, counters) = test_enginefs_with_file_count(0);
-        enginefs.seeding_enabled.store(false, Ordering::Relaxed);
 
         enginefs
             .schedule_torrent_pause_after(TEST_HASH.to_string(), Duration::from_millis(10))

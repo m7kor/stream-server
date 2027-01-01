@@ -7,6 +7,18 @@ use tokio::fs::{File, OpenOptions};
 use tokio::io::{self, AsyncRead, AsyncSeek, AsyncWrite};
 use tokio::sync::{Notify, watch};
 
+/// Upper bound for bytes extracted from a single archive entry, guarding both
+/// the async and sync extraction paths against decompression bombs.
+const MAX_EXTRACTED_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+fn exceeds_archive_limit_for(current_bytes: u64, additional_bytes: usize, limit: u64) -> bool {
+    current_bytes.saturating_add(additional_bytes as u64) > limit
+}
+
+fn exceeds_archive_limit(current_bytes: u64, additional_bytes: usize) -> bool {
+    exceeds_archive_limit_for(current_bytes, additional_bytes, MAX_EXTRACTED_ARCHIVE_BYTES)
+}
+
 #[derive(Clone, Debug)]
 struct StateSnapshot {
     written_bytes: u64,
@@ -122,9 +134,8 @@ impl AsyncWrite for CacheWriter {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         // Guard against decompression bombs while permitting large 4K media files.
-        const MAX_EXTRACTED_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
         let current = self.state_tx.borrow().written_bytes;
-        if current.saturating_add(buf.len() as u64) > MAX_EXTRACTED_ARCHIVE_BYTES {
+        if exceeds_archive_limit(current, buf.len()) {
             let err = "Archive extraction exceeded maximum allowed size".to_string();
             self.set_error(err.clone());
             return Poll::Ready(Err(io::Error::other(err)));
@@ -175,6 +186,7 @@ impl CacheWriter {
             state_tx: self.state_tx.clone(),
             file,
             notify: self.notify.clone(),
+            max_bytes: MAX_EXTRACTED_ARCHIVE_BYTES,
         })
     }
 }
@@ -184,6 +196,7 @@ pub struct SyncCacheWriter {
     state_tx: watch::Sender<StateSnapshot>,
     file: std::fs::File,
     notify: Arc<Notify>,
+    max_bytes: u64,
 }
 
 impl SyncCacheWriter {
@@ -205,10 +218,16 @@ impl SyncCacheWriter {
 
 impl std::io::Write for SyncCacheWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let current = self.state_tx.borrow().written_bytes;
+        if exceeds_archive_limit_for(current, buf.len(), self.max_bytes) {
+            let err = "Archive extraction exceeded maximum allowed size".to_string();
+            self.set_error(err.clone());
+            return Err(io::Error::other(err));
+        }
         let n = self.file.write(buf)?;
         if n > 0 {
             self.state_tx.send_modify(|state| {
-                state.written_bytes += n as u64;
+                state.written_bytes = state.written_bytes.saturating_add(n as u64);
             });
             self.notify.notify_waiters();
         }
@@ -354,5 +373,35 @@ impl AsyncSeek for ProgressiveReader {
             self.pos = new_pos;
         }
         poll
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProgressiveCache, exceeds_archive_limit};
+    use std::io::Write;
+
+    #[test]
+    fn archive_extraction_limit_rejects_overflowing_chunks() {
+        assert!(!exceeds_archive_limit(0, 1024));
+        assert!(!exceeds_archive_limit(
+            super::MAX_EXTRACTED_ARCHIVE_BYTES,
+            0
+        ));
+        assert!(exceeds_archive_limit(super::MAX_EXTRACTED_ARCHIVE_BYTES, 1));
+        assert!(exceeds_archive_limit(u64::MAX, 1));
+    }
+
+    #[tokio::test]
+    async fn sync_writer_rejects_writes_beyond_its_limit() {
+        let (cache, async_writer) = ProgressiveCache::new(None).await.expect("cache");
+        let mut writer = async_writer.try_clone_sync().expect("sync writer");
+        writer.max_bytes = 4;
+        writer.write_all(b"abcd").expect("within limit");
+        let error = writer
+            .write(b"e")
+            .expect_err("write beyond limit must fail");
+        assert!(error.to_string().contains("maximum allowed size"));
+        assert!(cache.state_rx.borrow().error.is_some());
     }
 }

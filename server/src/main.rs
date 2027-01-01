@@ -152,7 +152,6 @@ mod app {
         let stats_item = tray_handle.stats_item;
         let update_item = tray_handle.update_item;
         let auto_update_item = tray_handle.auto_update_item;
-        let seeding_item = tray_handle.seeding_item;
         let install_update_item = tray_handle.install_update_item;
 
         event_loop.run(move |event, _, control_flow| {
@@ -188,11 +187,6 @@ mod app {
                             let _ = tx.blocking_send(());
                         }
                     }
-                    stream_server::tray::UserEvent::ToggleSeeding => {
-                        let enabled = seeding_item.is_checked();
-                        tray_stats.set_seeding_enabled(enabled);
-                        stream_server::tray::trigger_seeding_toggle(enabled);
-                    }
                     stream_server::tray::UserEvent::ToggleAutoUpdate => {
                         let enabled = auto_update_item.is_checked();
                         tray_stats.set_auto_update_enabled(enabled);
@@ -224,7 +218,6 @@ mod app {
                         stats_item.set_text(&stats_line);
                         update_item.set_text(tray_stats.format_update_line());
                         auto_update_item.set_checked(tray_stats.auto_update_enabled());
-                        seeding_item.set_checked(tray_stats.seeding_enabled());
                         install_update_item.set_enabled(tray_stats.update_install_enabled());
                     }
                 }
@@ -318,10 +311,10 @@ mod app {
         ];
 
         for (program, args) in attempts {
-            if let Ok(status) = std::process::Command::new(program).args(args).status() {
-                if status.success() {
-                    return;
-                }
+            if let Ok(status) = std::process::Command::new(program).args(args).status()
+                && status.success()
+            {
+                return;
             }
         }
 

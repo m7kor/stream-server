@@ -112,7 +112,14 @@ pub fn prepare_apply_plan(
 }
 
 pub fn spawn_helper(helper: &Path, plan_path: &Path) -> Result<(), UpdateError> {
-    Command::new(helper)
+    let mut command = Command::new(helper);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
         .arg("--apply")
         .arg(plan_path)
         .spawn()

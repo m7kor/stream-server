@@ -215,8 +215,14 @@ pub fn ffmpeg_tools_available() -> bool {
 }
 
 fn command_available(command: &Path) -> bool {
-    Command::new(command)
-        .arg("-version")
+    let mut cmd = Command::new(command);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.arg("-version")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -310,11 +316,15 @@ fn extract_ffmpeg(zip_path: &Path, target_dir: &Path) -> Result<()> {
     let mut extracted_ffmpeg = false;
     let mut extracted_ffprobe = false;
 
+    const MAX_FFMPEG_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
-        let name = file.name().to_owned();
-
-        let path = Path::new(&name);
+        if file.is_symlink() || !file.is_file() {
+            continue;
+        }
+        let Some(path) = file.enclosed_name() else {
+            continue;
+        };
         if let Some(file_name) = path.file_name() {
             let file_name_str = file_name.to_string_lossy();
 
@@ -326,13 +336,22 @@ fn extract_ffmpeg(zip_path: &Path, target_dir: &Path) -> Result<()> {
             // Or if it was inside a bin/ directory in the archive
             let is_in_bin = path.components().any(|c| c.as_os_str() == "bin");
 
-            if (is_target_file || is_in_bin) && !file.is_dir() {
+            if is_target_file || is_in_bin {
                 let dest_path = target_dir.join("bin").join(file_name);
                 if let Some(parent) = dest_path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
                 let mut outfile = std::fs::File::create(&dest_path)?;
-                std::io::copy(&mut file, &mut outfile)?;
+                let mut limited = std::io::Read::take(&mut file, MAX_FFMPEG_ENTRY_BYTES + 1);
+                let copied = std::io::copy(&mut limited, &mut outfile)?;
+                if copied > MAX_FFMPEG_ENTRY_BYTES {
+                    drop(outfile);
+                    let _ = std::fs::remove_file(&dest_path);
+                    anyhow::bail!(
+                        "FFmpeg archive entry {} exceeds maximum allowed size",
+                        file_name_str
+                    );
+                }
 
                 if file_name_str == "ffmpeg.exe" {
                     extracted_ffmpeg = true;

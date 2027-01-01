@@ -56,6 +56,25 @@ pub async fn stage_update(
     tokio::fs::create_dir_all(&dir).await?;
 
     let checksum_text = fetch_checksum_text(client, &candidate.assets.checksums).await?;
+    if let Some(public_key) = super::assets::UPDATE_SIGNING_PUBLIC_KEY
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let sig_asset = candidate.assets.checksums_sig.as_ref().ok_or_else(|| {
+            UpdateError::invalid_release("release is missing required SHA256SUMS.txt.sig signature")
+        })?;
+        let sig_text = super::assets::fetch_signature_text(client, sig_asset).await?;
+        super::assets::verify_ed25519_signature(checksum_text.as_bytes(), &sig_text, public_key)?;
+        tracing::info!(
+            tag = %candidate.tag,
+            "verified Ed25519 signature over server SHA256SUMS.txt"
+        );
+    } else {
+        tracing::warn!(
+            tag = %candidate.tag,
+            "STREMIO_UPDATE_PUBLIC_KEY is not configured; falling back to unsigned SHA-256 verification"
+        );
+    }
     let checksums = parse_sha256sums(&checksum_text);
     if checksums.is_empty() {
         return Err(UpdateError::new(

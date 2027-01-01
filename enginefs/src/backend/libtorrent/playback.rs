@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -372,12 +371,6 @@ impl TorrentPlaybackState {
         self.phase = LibtorrentNetworkPhase::PausePending;
         self.generation
     }
-
-    fn keep_active_for_seeding(&mut self, generation: u64) {
-        if self.generation == generation && self.phase == LibtorrentNetworkPhase::PausePending {
-            self.phase = LibtorrentNetworkPhase::Active;
-        }
-    }
 }
 
 struct Selection {
@@ -448,7 +441,6 @@ enum PlaybackCommand {
         info_hash: String,
         generation: u64,
     },
-    SeedingEnabled(bool),
     PieceVerified {
         info_hash: String,
         piece: i32,
@@ -464,7 +456,6 @@ pub(crate) struct LibtorrentPlaybackCoordinator {
     alerts: Arc<LibtorrentAlertHub>,
     entries: Mutex<HashMap<String, Arc<TorrentPlaybackEntry>>>,
     command_tx: mpsc::UnboundedSender<PlaybackCommand>,
-    seeding_enabled: AtomicBool,
     storage_mode: LibtorrentStorageMode,
     config: crate::backend::BackendConfig,
 }
@@ -482,7 +473,6 @@ impl LibtorrentPlaybackCoordinator {
             alerts,
             entries: Mutex::new(HashMap::new()),
             command_tx,
-            seeding_enabled: AtomicBool::new(true),
             storage_mode,
             config,
         });
@@ -556,13 +546,6 @@ impl LibtorrentPlaybackCoordinator {
             entry.state.lock().await.cancellation.cancel();
         }
         self.alerts.remove_torrent(&info_hash);
-    }
-
-    pub(crate) fn set_seeding_enabled(&self, enabled: bool) {
-        self.seeding_enabled.store(enabled, Ordering::Relaxed);
-        let _ = self
-            .command_tx
-            .send(PlaybackCommand::SeedingEnabled(enabled));
     }
 
     pub(crate) async fn metadata_layout(
@@ -745,7 +728,7 @@ impl LibtorrentPlaybackCoordinator {
                 native_priority,
                 true,
                 false,
-                !complete || self.seeding_enabled.load(Ordering::Relaxed),
+                !complete,
                 foreground,
             )
         };
@@ -790,14 +773,7 @@ impl LibtorrentPlaybackCoordinator {
         let entry = self.entry(&info_hash).await;
         let selection = {
             let mut state = entry.state.lock().await;
-            state.select(
-                file_idx,
-                native_priority,
-                false,
-                true,
-                !complete || self.seeding_enabled.load(Ordering::Relaxed),
-                false,
-            )
+            state.select(file_idx, native_priority, false, true, !complete, false)
         };
         if !selection.changed {
             tracing::debug!(
@@ -848,10 +824,6 @@ impl LibtorrentPlaybackCoordinator {
             reason,
             "HLS playback generation cancelled"
         );
-        if self.seeding_enabled.load(Ordering::Relaxed) {
-            entry.state.lock().await.keep_active_for_seeding(generation);
-            return Ok(());
-        }
         if already_paused {
             entry.state.lock().await.phase = LibtorrentNetworkPhase::PausedIdle;
             return Ok(());
@@ -951,7 +923,7 @@ impl LibtorrentPlaybackCoordinator {
             start.file_idx,
             selection.native_priority,
         )?;
-        let local_fast_path = complete && !self.seeding_enabled.load(Ordering::Relaxed) && {
+        let local_fast_path = complete && {
             let state = entry.state.lock().await;
             state.phase == LibtorrentNetworkPhase::PausedIdle
                 && state.acknowledged_priorities.as_deref() == Some(desired.as_slice())
@@ -991,10 +963,8 @@ impl LibtorrentPlaybackCoordinator {
 
         if complete {
             drop(operation);
-            if !self.seeding_enabled.load(Ordering::Relaxed) {
-                self.perform_pause(info_hash, entry, selection.generation, false)
-                    .await?;
-            }
+            self.perform_pause(info_hash, entry, selection.generation, false)
+                .await?;
             tracing::debug!(
                 info_hash = %info_hash,
                 file_idx = start.file_idx,
@@ -1549,26 +1519,6 @@ impl LibtorrentPlaybackCoordinator {
                     "Libtorrent metadata permit released"
                 );
             }
-            PlaybackCommand::SeedingEnabled(enabled) => {
-                if enabled {
-                    self.resume_idle_torrents_for_seeding().await;
-                } else {
-                    let entries = self
-                        .entries
-                        .lock()
-                        .await
-                        .values()
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    for entry in entries {
-                        entry
-                            .state
-                            .lock()
-                            .await
-                            .schedule_idle_if_needed(Instant::now());
-                    }
-                }
-            }
             PlaybackCommand::PieceVerified { info_hash, piece } => {
                 let entry = self.entries.lock().await.get(&info_hash).cloned();
                 let Some(entry) = entry else {
@@ -1603,8 +1553,7 @@ impl LibtorrentPlaybackCoordinator {
                         .selected_file
                         .map(|file_idx| (file_idx, state.generation, state.phase))
                 };
-                if !self.seeding_enabled.load(Ordering::Relaxed)
-                    && let Some((file_idx, generation, LibtorrentNetworkPhase::Active)) = selected
+                if let Some((file_idx, generation, LibtorrentNetworkPhase::Active)) = selected
                     && let Some(layout) = entry.layout.get()
                     && self
                         .file_is_complete_with_layout(&info_hash, layout, file_idx)
@@ -1657,9 +1606,6 @@ impl LibtorrentPlaybackCoordinator {
     }
 
     async fn pause_due_torrents(self: &Arc<Self>) {
-        if self.seeding_enabled.load(Ordering::Relaxed) {
-            return;
-        }
         let entries = self
             .entries
             .lock()
@@ -1728,10 +1674,6 @@ impl LibtorrentPlaybackCoordinator {
         generation: u64,
         clear_selection: bool,
     ) -> Result<()> {
-        if self.seeding_enabled.load(Ordering::Relaxed) {
-            entry.state.lock().await.keep_active_for_seeding(generation);
-            return Ok(());
-        }
         let pause_started = Instant::now();
         let _operation = entry.operation.lock().await;
         {
@@ -1884,39 +1826,6 @@ impl LibtorrentPlaybackCoordinator {
             upload_rate: status.upload_rate,
         })
     }
-
-    async fn resume_idle_torrents_for_seeding(self: &Arc<Self>) {
-        let entries = self
-            .entries
-            .lock()
-            .await
-            .iter()
-            .map(|(hash, entry)| (hash.clone(), entry.clone()))
-            .collect::<Vec<_>>();
-        for (info_hash, entry) in entries {
-            let _operation = entry.operation.lock().await;
-            let should_resume = {
-                let mut state = entry.state.lock().await;
-                state.idle_deadline = None;
-                matches!(
-                    state.phase,
-                    LibtorrentNetworkPhase::PausePending | LibtorrentNetworkPhase::PausedIdle
-                )
-            };
-            if !should_resume {
-                continue;
-            }
-            let session = self.session.read().await;
-            if let Ok(mut handle) = session.find_torrent(&info_hash) {
-                if handle.status().is_paused {
-                    handle.resume();
-                    handle.force_reannounce_with_flags(true, false);
-                    handle.force_dht_announce();
-                }
-                entry.state.lock().await.phase = LibtorrentNetworkPhase::Active;
-            }
-        }
-    }
 }
 
 fn desired_priorities(file_count: usize, file_idx: usize, priority: i32) -> Result<Vec<i32>> {
@@ -2020,19 +1929,6 @@ mod tests {
 
         tokio::time::advance(Duration::from_secs(2)).await;
         assert!(!state.hls_is_active(Instant::now()));
-    }
-
-    #[test]
-    fn hls_destroy_does_not_leave_pause_pending_when_seeding() {
-        let mut state = TorrentPlaybackState::new();
-        state.select(2, 1, false, true, true, false);
-
-        let generation = state.begin_pause();
-        state.keep_active_for_seeding(generation);
-
-        assert_eq!(state.phase, LibtorrentNetworkPhase::Active);
-        assert!(state.selected_file.is_none());
-        assert!(state.hls_last_activity.is_none());
     }
 
     #[test]

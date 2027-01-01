@@ -87,8 +87,6 @@ pub struct SettingsPayload {
     pub update_channel: String,
     #[serde(rename = "updateCheckIntervalHours", default)]
     pub update_check_interval_hours: u64,
-    #[serde(rename = "seedingEnabled", default)]
-    pub seeding_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1481,7 +1479,6 @@ fn write_settings_to_ui(ui: &AppWindow, settings: SettingsPayload) {
     ui.set_auto_update_enabled(settings.auto_update_enabled);
     ui.set_update_channel(settings.update_channel.into());
     ui.set_update_check_interval_hours(settings.update_check_interval_hours.to_string().into());
-    ui.set_seeding_enabled(settings.seeding_enabled);
 }
 
 fn read_settings_from_ui(ui: &AppWindow) -> Result<SettingsPayload> {
@@ -1531,7 +1528,6 @@ fn read_settings_from_ui(ui: &AppWindow) -> Result<SettingsPayload> {
             "updateCheckIntervalHours",
             ui.get_update_check_interval_hours(),
         )?,
-        seeding_enabled: ui.get_seeding_enabled(),
     })
 }
 

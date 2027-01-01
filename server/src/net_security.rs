@@ -113,6 +113,7 @@ fn is_allowlisted(host: &str, ip: IpAddr) -> bool {
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_STREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_REDIRECTS: usize = 5;
 
 #[derive(Debug)]
@@ -272,20 +273,26 @@ pub async fn resolve_public_addrs(url: &Url) -> Result<Vec<SocketAddr>, NetSecur
     Ok(addrs)
 }
 
-/// Builds a reqwest client pinned to the already-validated socket addresses for
-/// `url`'s host, with redirects disabled so callers can validate every hop.
-pub fn build_pinned_client(
+/// Builds a reqwest client pinned to already-validated socket addresses with
+/// optional total request timeout and per-read idle timeout.
+pub fn build_pinned_client_with_timeouts(
     url: &Url,
     addrs: &[SocketAddr],
-    timeout: Duration,
+    total_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
 ) -> Result<Client, NetSecurityError> {
     let host = url
         .host_str()
         .ok_or_else(|| NetSecurityError::bad_request("URL is missing a host"))?;
     let mut builder = Client::builder()
         .redirect(Policy::none())
-        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-        .timeout(timeout);
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT);
+    if let Some(timeout) = total_timeout {
+        builder = builder.timeout(timeout);
+    }
+    if let Some(read_timeout) = read_timeout {
+        builder = builder.read_timeout(read_timeout);
+    }
     if host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() {
         builder = builder.resolve_to_addrs(host, addrs);
     }
@@ -309,6 +316,45 @@ pub async fn safe_fetch_with_redirects(
     timeout: Duration,
     max_redirects: usize,
 ) -> Result<(Response, Url), NetSecurityError> {
+    safe_fetch_with_timeouts(
+        initial_method,
+        initial_url,
+        initial_headers,
+        Some(timeout),
+        None,
+        max_redirects,
+    )
+    .await
+}
+
+/// Streaming variant of [`safe_fetch_with_redirects`] with a connect timeout
+/// and per-chunk idle `read_timeout`, without capping total stream duration.
+pub async fn safe_stream_with_redirects(
+    initial_method: Method,
+    initial_url: Url,
+    initial_headers: HeaderMap,
+    read_timeout: Duration,
+    max_redirects: usize,
+) -> Result<(Response, Url), NetSecurityError> {
+    safe_fetch_with_timeouts(
+        initial_method,
+        initial_url,
+        initial_headers,
+        None,
+        Some(read_timeout),
+        max_redirects,
+    )
+    .await
+}
+
+async fn safe_fetch_with_timeouts(
+    initial_method: Method,
+    initial_url: Url,
+    initial_headers: HeaderMap,
+    total_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+    max_redirects: usize,
+) -> Result<(Response, Url), NetSecurityError> {
     let mut current_url = initial_url;
     let mut current_method = initial_method;
     let mut current_headers = initial_headers;
@@ -318,7 +364,8 @@ pub async fn safe_fetch_with_redirects(
             return Err(NetSecurityError::bad_request("Unsupported URL scheme"));
         }
         let addrs = resolve_public_addrs(&current_url).await?;
-        let client = build_pinned_client(&current_url, &addrs, timeout)?;
+        let client =
+            build_pinned_client_with_timeouts(&current_url, &addrs, total_timeout, read_timeout)?;
         let mut req = client.request(current_method.clone(), current_url.clone());
         for (name, value) in &current_headers {
             req = req.header(name, value);

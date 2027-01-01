@@ -55,8 +55,7 @@ pub fn router() -> Router<AppState> {
         .route("/stream/{key}/{*file}", get(stream_content_path))
 }
 
-const MAX_ARCHIVE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
-const ARCHIVE_DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_ARCHIVE_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_LZ_PARAM_BYTES: usize = 256 * 1024;
 const MAX_LZ_JSON_CHARS: usize = 2 * 1024 * 1024;
 const MAX_SESSION_KEY_LEN: usize = 256;
@@ -85,11 +84,11 @@ async fn resolve_path(
 
     let log_url = net_security::redacted_url_for_log(&parsed);
     tracing::info!("Downloading archive from URL: {}", log_url);
-    let (response, _) = net_security::safe_fetch_with_redirects(
+    let (response, _) = net_security::safe_stream_with_redirects(
         reqwest::Method::GET,
         parsed.clone(),
         reqwest::header::HeaderMap::new(),
-        ARCHIVE_DOWNLOAD_TIMEOUT,
+        net_security::DEFAULT_STREAM_READ_TIMEOUT,
         DEFAULT_MAX_REDIRECTS,
     )
     .await
@@ -105,6 +104,11 @@ async fn resolve_path(
     if let Some(len) = response.content_length()
         && len > MAX_ARCHIVE_DOWNLOAD_BYTES
     {
+        tracing::warn!(
+            content_length = len,
+            limit = MAX_ARCHIVE_DOWNLOAD_BYTES,
+            "archive exceeds maximum supported size"
+        );
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
 
@@ -361,12 +365,8 @@ async fn create_session_internal(
         Err(status) => return (status, "Failed to select archive file").into_response(),
     };
 
-    const ARCHIVE_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
-    const MAX_ARCHIVE_SESSIONS: usize = 64;
-    state
-        .archive_cache
-        .retain(|_, session| session.created.elapsed() < ARCHIVE_SESSION_TTL);
-    while state.archive_cache.len() >= MAX_ARCHIVE_SESSIONS {
+    let _ = state.prune_expired_sessions();
+    while state.archive_cache.len() >= crate::state::MAX_ARCHIVE_SESSIONS {
         let Some(oldest_key) = state
             .archive_cache
             .iter()

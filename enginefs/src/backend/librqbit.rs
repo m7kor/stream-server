@@ -21,14 +21,20 @@ impl LibrqbitBackend {
         debug!(path = ?download_dir, "Storing downloads");
 
         let session_opts = librqbit::SessionOptions {
-            listen_port_range: Some(42000..42010),
-            enable_upnp_port_forwarding: true,
+            listen: Some(librqbit::ListenerOptions {
+                listen_addr: std::net::SocketAddr::from(([0, 0, 0, 0], 42000)),
+                enable_upnp_port_forwarding: true,
+                ..Default::default()
+            }),
             persistence: Some(librqbit::SessionPersistenceConfig::Json {
                 folder: Some(download_dir.clone()),
             }),
-            peer_opts: Some(librqbit::PeerConnectionOptions {
-                connect_timeout: Some(Duration::from_secs(10)),
-                read_write_timeout: Some(Duration::from_secs(30)),
+            connect: Some(librqbit::ConnectionOptions {
+                peer_opts: Some(librqbit::PeerConnectionOptions {
+                    connect_timeout: Some(Duration::from_secs(10)),
+                    read_write_timeout: Some(Duration::from_secs(30)),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -162,7 +168,7 @@ impl TorrentHandle for LibrqbitHandle {
         self.handle
             .metadata
             .load_full()
-            .and_then(|m| m.info.name.as_ref().map(|n| n.to_string()))
+            .and_then(|m| m.info.name().map(|n| n.to_string()))
     }
 
     async fn stats(&self) -> EngineStats {
@@ -192,20 +198,18 @@ impl TorrentHandle for LibrqbitHandle {
         let mut total_size = 0u64;
         let mut offset = 0u64;
         if let Some(m) = self.handle.metadata.load_full() {
-            if let Ok(iter) = m.info.iter_file_details() {
-                for f in iter {
-                    let filename = f.filename.to_string().unwrap_or_default();
-                    files.push(StatsFile {
-                        name: filename.clone(),
-                        path: filename,
-                        length: f.len,
-                        offset,
-                        downloaded: 0, // TODO: Implement per-file progress for librqbit if needed
-                        progress: 0.0,
-                    });
-                    total_size += f.len;
-                    offset += f.len;
-                }
+            for f in m.info.iter_file_details() {
+                let filename = f.filename.to_string();
+                files.push(StatsFile {
+                    name: filename.clone(),
+                    path: filename,
+                    length: f.len,
+                    offset,
+                    downloaded: 0, // TODO: Implement per-file progress for librqbit if needed
+                    progress: 0.0,
+                });
+                total_size += f.len;
+                offset += f.len;
             }
         }
 
@@ -277,6 +281,7 @@ impl TorrentHandle for LibrqbitHandle {
             .handle
             .clone()
             .stream(file_idx)
+            .await
             .context("Failed to stream from librqbit")?;
         Ok(Box::new(stream))
     }
@@ -284,13 +289,11 @@ impl TorrentHandle for LibrqbitHandle {
     async fn get_files(&self) -> Vec<BackendFileInfo> {
         let mut files = Vec::new();
         if let Some(m) = self.handle.metadata.load_full() {
-            if let Ok(iter) = m.info.iter_file_details() {
-                for f in iter {
-                    files.push(BackendFileInfo {
-                        name: f.filename.to_string().unwrap_or_default(),
-                        length: f.len,
-                    });
-                }
+            for f in m.info.iter_file_details() {
+                files.push(BackendFileInfo {
+                    name: f.filename.to_string(),
+                    length: f.len,
+                });
             }
         }
         files

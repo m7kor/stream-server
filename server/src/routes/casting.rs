@@ -7,11 +7,34 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::json;
+use std::pin::Pin;
 use std::process::Stdio;
+use std::task::{Context, Poll};
 use tokio::process::Command;
 use tokio_util::io::ReaderStream;
+
+/// Keeps the transcode concurrency permit and (for external media) the pinned
+/// media proxy alive for as long as FFmpeg's stdout stream is being served.
+struct CastStream<S> {
+    inner: S,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _pinned_proxy: Option<crate::pinned_proxy::PinnedHttpProxy>,
+}
+
+impl<S: Stream + Unpin> Stream for CastStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct TranscodeParams {
@@ -64,11 +87,37 @@ pub async fn transcode(
     State(state): State<AppState>,
     Query(params): Query<TranscodeParams>,
 ) -> Response {
-    let video_url =
+    let (video_url, pinned_addrs) =
         match net_security::validate_media_input_url(&params.video, &state.base_url).await {
-            Ok(url) => url.to_string(),
+            Ok(validated) => validated,
             Err(err) => return (err.status, err.message).into_response(),
         };
+    let video_url = video_url.to_string();
+    let pinned_proxy = if pinned_addrs.is_empty() {
+        None
+    } else {
+        let host = url::Url::parse(&video_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned));
+        let port = url::Url::parse(&video_url)
+            .ok()
+            .and_then(|url| url.port_or_known_default())
+            .unwrap_or(80);
+        let Some(host) = host else {
+            return (StatusCode::BAD_REQUEST, "Invalid media URL host").into_response();
+        };
+        match crate::pinned_proxy::PinnedHttpProxy::start(&host, port, pinned_addrs.clone()) {
+            Ok(proxy) => Some(proxy),
+            Err(error) => {
+                tracing::error!(%error, "Failed to start pinned media proxy");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to prepare pinned media connection",
+                )
+                    .into_response();
+            }
+        }
+    };
     let offset = params.time.unwrap_or(0.0);
     if !offset.is_finite() || offset < 0.0 || offset > 30.0 * 24.0 * 3600.0 {
         return (StatusCode::BAD_REQUEST, "Invalid transcode start time").into_response();
@@ -90,12 +139,18 @@ pub async fn transcode(
         "-nostdin".to_string(),
         "-protocol_whitelist".to_string(),
         "http,https,tcp,tls,crypto".to_string(),
+    ];
+    if let Some(proxy) = &pinned_proxy {
+        args.push("-http_proxy".to_string());
+        args.push(proxy.url().to_string());
+    }
+    args.extend([
         "-copyts".to_string(),
         "-ss".to_string(),
         offset.to_string(),
         "-i".to_string(),
         video_url,
-    ];
+    ]);
 
     args.extend(vec![
         "-c:v".to_string(),
@@ -156,8 +211,11 @@ pub async fn transcode(
         )
             .into_response();
     };
-    let stream =
-        ReaderStream::new(net_security::ChildStdoutReader::new(child, stdout).with_permit(permit));
+    let stream = CastStream {
+        inner: ReaderStream::new(net_security::ChildStdoutReader::new(child, stdout)),
+        _permit: permit,
+        _pinned_proxy: pinned_proxy,
+    };
 
     let content_type = if is_fmp4 {
         "video/mp4"

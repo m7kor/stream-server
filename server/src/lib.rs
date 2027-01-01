@@ -167,6 +167,7 @@ mod ffmpeg_setup;
 mod local_addon;
 mod net_security;
 mod peer;
+mod pinned_proxy;
 mod routes;
 mod ssdp;
 mod state;

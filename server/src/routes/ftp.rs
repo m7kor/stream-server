@@ -83,12 +83,12 @@ async fn stream_ftp(Path(filename): Path<String>, Query(params): Query<FtpQuery>
         return stream_http(parsed, &filename).await;
     }
 
-    let ftp_url = match net_security::validate_ftp_target(raw_url).await {
-        Ok(url) => url,
+    let (ftp_url, resolved_addrs) = match net_security::validate_ftp_target(raw_url).await {
+        Ok(validated) => validated,
         Err(err) => return (err.status, err.message).into_response(),
     };
 
-    stream_via_curl(ftp_url.as_str(), &filename).await
+    stream_via_curl(ftp_url.as_str(), &resolved_addrs, &filename).await
 }
 
 async fn stream_http(url: url::Url, filename: &str) -> Response {
@@ -140,7 +140,31 @@ async fn stream_http(url: url::Url, filename: &str) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn stream_via_curl(url: &str, filename: &str) -> Response {
+/// Builds a curl `--resolve` value that pins `url`'s hostname to the already
+/// validated socket addresses. Returns `None` for IP-literal URLs (curl
+/// connects to them directly, so there is nothing to re-resolve).
+fn curl_resolve_arg(url: &url::Url, addrs: &[std::net::SocketAddr]) -> Option<String> {
+    let host = url.host_str()?.trim_matches(['[', ']']);
+    if host.parse::<std::net::IpAddr>().is_ok() || addrs.is_empty() {
+        return None;
+    }
+    let port = crate::net_security::default_port(url);
+    let addresses = addrs
+        .iter()
+        .map(|addr| match addr.ip() {
+            std::net::IpAddr::V4(ip) => ip.to_string(),
+            std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    Some(format!("{host}:{port}:{addresses}"))
+}
+
+async fn stream_via_curl(
+    url: &str,
+    resolved_addrs: &[std::net::SocketAddr],
+    filename: &str,
+) -> Response {
     use tokio_util::io::ReaderStream;
 
     static FTP_SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
@@ -160,22 +184,26 @@ async fn stream_via_curl(url: &str, filename: &str) -> Response {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.kill_on_drop(true)
-        .args([
-            "-sS",
-            "--proto",
-            "=ftp,ftps",
-            "--proto-redir",
-            "=ftp,ftps",
-            "--connect-timeout",
-            "15",
-            "--speed-limit",
-            "1024",
-            "--speed-time",
-            "30",
-            "--",
-            url,
-        ])
+    cmd.kill_on_drop(true);
+    cmd.args([
+        "-sS",
+        "--proto",
+        "=ftp,ftps",
+        "--proto-redir",
+        "=ftp,ftps",
+        "--connect-timeout",
+        "15",
+        "--speed-limit",
+        "1024",
+        "--speed-time",
+        "30",
+    ]);
+    if let Ok(parsed) = url::Url::parse(url)
+        && let Some(resolve) = curl_resolve_arg(&parsed, resolved_addrs)
+    {
+        cmd.args(["--resolve", &resolve]);
+    }
+    cmd.args(["--", url])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
 
@@ -212,4 +240,26 @@ async fn stream_via_curl(url: &str, filename: &str) -> Response {
         .header("contentFeatures.dlna.org", compat::DLNA_CONTENT_FEATURES)
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::curl_resolve_arg;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn resolve_pins_hostname_but_not_ip_literals() {
+        let url = url::Url::parse("ftp://files.example.com/movie.mkv").unwrap();
+        let addrs = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 21),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 21),
+        ];
+        assert_eq!(
+            curl_resolve_arg(&url, &addrs).as_deref(),
+            Some("files.example.com:21:203.0.113.10,[::1]")
+        );
+
+        let ip_literal = url::Url::parse("ftp://203.0.113.10/movie.mkv").unwrap();
+        assert_eq!(curl_resolve_arg(&ip_literal, &addrs), None);
+    }
 }

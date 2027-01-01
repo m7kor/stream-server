@@ -228,3 +228,167 @@ fn in_process_router_tracks_state_generation_and_enforces_auth() -> anyhow::Resu
     );
     Ok(())
 }
+
+#[test]
+fn embedded_e2e_proxy_subtitles_and_archive_with_mock_upstream() -> anyhow::Result<()> {
+    use axum::routing::get;
+    use std::io::Write as _;
+    use std::sync::Arc;
+
+    let _guard = lock_embedded_server();
+
+    // Build a small ZIP archive in memory for the archive streaming leg.
+    let zip_bytes = {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        writer.start_file("movie.txt", options)?;
+        writer.write_all(b"zip-content")?;
+        writer.finish()?.into_inner()
+    };
+    let zip_body = Arc::new(zip_bytes);
+
+    let mock_router = axum::Router::new()
+        .route(
+            "/master.m3u8",
+            get(|| async {
+                (
+                    [("content-type", "application/vnd.apple.mpegurl")],
+                    "#EXTM3U\nseg0.ts\n",
+                )
+            }),
+        )
+        .route("/seg0.ts", get(|| async { "SEGDATA" }))
+        .route(
+            "/sub.srt",
+            get(|| async { "1\n00:00:01,000 --> 00:00:02,000\nHello\n" }),
+        )
+        .route(
+            "/test.zip",
+            get(move || {
+                let body = zip_body.clone();
+                async move { body.as_ref().clone() }
+            }),
+        );
+
+    let runtime = tokio::runtime::Runtime::new()?;
+    let mock_addr = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_router).await;
+        });
+        Ok::<_, anyhow::Error>(addr)
+    })?;
+
+    let config_dir = tempfile::tempdir()?;
+    let cache_dir = tempfile::tempdir()?;
+    let token = "e2e-test-token-0123456789abcdef";
+    let handle = stream_server::start(stream_server::ServerConfig {
+        http_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        config_dir: Some(config_dir.path().join("config")),
+        cache_dir: Some(cache_dir.path().join("cache")),
+        auth_token: Some(token.to_string()),
+        ..stream_server::ServerConfig::embedded()
+    })?;
+    let base = format!("http://{}", handle.http_addr());
+    let upstream = format!("http://{mock_addr}");
+    let client = reqwest::blocking::Client::builder().no_proxy().build()?;
+
+    // Before allowlisting loopback, the proxy must reject the private target.
+    let proxy_playlist_url = format!(
+        "{base}/proxy/?d={}",
+        urlencoding::encode(&format!("{upstream}/master.m3u8"))
+    );
+    let blocked = client
+        .get(&proxy_playlist_url)
+        .header("x-stremio-token", token)
+        .send()?;
+    assert!(
+        blocked.status().is_client_error(),
+        "loopback proxy target must be rejected before allowlisting, got {}",
+        blocked.status()
+    );
+
+    // Allowlist loopback through the real settings API.
+    let update = client
+        .post(format!("{base}/settings"))
+        .header("x-stremio-token", token)
+        .json(&serde_json::json!({ "proxyPrivateAllowlist": "127.0.0.1" }))
+        .send()?;
+    assert_eq!(update.status(), reqwest::StatusCode::OK);
+    let update_json: serde_json::Value = update.json()?;
+    assert_eq!(update_json["success"], true);
+
+    // 1) Proxy rewrites an HLS playlist and serves the rewritten segment.
+    let playlist = client
+        .get(&proxy_playlist_url)
+        .header("x-stremio-token", token)
+        .send()?;
+    assert_eq!(playlist.status(), reqwest::StatusCode::OK);
+    let playlist_text = playlist.text()?;
+    let segment_uri = playlist_text
+        .lines()
+        .find(|line| line.starts_with("/proxy/"))
+        .ok_or_else(|| anyhow::anyhow!("rewritten segment URI missing: {playlist_text}"))?
+        .to_string();
+    assert!(segment_uri.contains("seg0.ts"));
+
+    let segment = client
+        .get(format!("{base}{segment_uri}"))
+        .header("x-stremio-token", token)
+        .send()?;
+    assert_eq!(segment.status(), reqwest::StatusCode::OK);
+    assert_eq!(segment.text()?, "SEGDATA");
+
+    // 2) Public subtitle proxy converts SRT -> VTT without a token once the
+    // upstream host is allowlisted.
+    let subtitle_url = format!(
+        "{base}/subtitles.vtt?from={}",
+        urlencoding::encode(&format!("{upstream}/sub.srt"))
+    );
+    let subtitle = client.get(&subtitle_url).send()?;
+    assert_eq!(subtitle.status(), reqwest::StatusCode::OK);
+    let content_type = subtitle
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(content_type.starts_with("text/vtt"), "{content_type}");
+    let subtitle_text = subtitle.text()?;
+    assert!(subtitle_text.contains("WEBVTT"), "{subtitle_text}");
+    assert!(subtitle_text.contains("Hello"), "{subtitle_text}");
+
+    // 3) Archive create + stream from the mock HTTP upstream.
+    let create = client
+        .post(format!("{base}/zip/create"))
+        .header("x-stremio-token", token)
+        .json(&serde_json::json!({ "url": format!("{upstream}/test.zip") }))
+        .send()?;
+    assert_eq!(create.status(), reqwest::StatusCode::OK);
+    let create_json: serde_json::Value = create.json()?;
+    let key = create_json["key"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("archive key missing: {create_json}"))?
+        .to_string();
+
+    let archive_file = client
+        .get(format!("{base}/zip/stream/{key}/movie.txt"))
+        .header("x-stremio-token", token)
+        .send()?;
+    assert_eq!(archive_file.status(), reqwest::StatusCode::OK);
+    assert_eq!(archive_file.text()?, "zip-content");
+
+    // Clean up global allowlist before the next embedded test starts.
+    let reset = client
+        .post(format!("{base}/settings"))
+        .header("x-stremio-token", token)
+        .json(&serde_json::json!({ "proxyPrivateAllowlist": "" }))
+        .send()?;
+    assert_eq!(reset.status(), reqwest::StatusCode::OK);
+
+    handle.shutdown()?;
+    handle.join()?;
+    drop(runtime);
+    Ok(())
+}

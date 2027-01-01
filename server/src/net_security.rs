@@ -234,6 +234,17 @@ fn is_disallowed_hostname(host: &str) -> bool {
     lower == "localhost" || lower.ends_with(".localhost")
 }
 
+/// Returns the effective port for URLs whose scheme may not be known to the
+/// `url` crate's `port_or_known_default` (notably `ftps`).
+pub fn default_port(url: &Url) -> u16 {
+    url.port_or_known_default().unwrap_or(match url.scheme() {
+        "ftp" => 21,
+        "ftps" => 990,
+        "https" | "newss" => 443,
+        _ => 80,
+    })
+}
+
 /// Validates that `url` uses an allowed scheme (`http`/`https`) and resolves
 /// exclusively to public, routable IP addresses (or user-allowlisted LAN/VPN
 /// addresses configured via `proxyPrivateAllowlist`).
@@ -244,7 +255,7 @@ pub async fn resolve_public_addrs(url: &Url) -> Result<Vec<SocketAddr>, NetSecur
     if is_disallowed_hostname(host) {
         return Err(NetSecurityError::forbidden("Target host is not allowed"));
     }
-    let port = url.port_or_known_default().unwrap_or(80);
+    let port = default_port(url);
     let bare = host.trim_matches(['[', ']']);
     if let Ok(ip) = bare.parse::<IpAddr>() {
         if is_blocked_ip(ip) && !is_allowlisted(bare, ip) {
@@ -439,8 +450,11 @@ pub async fn read_body_limited(
     Ok(out)
 }
 
-/// Validates an FTP/FTPS URL before passing it to curl (with `--proto` and `--`).
-pub async fn validate_ftp_target(raw: &str) -> Result<Url, NetSecurityError> {
+/// Validates an FTP/FTPS URL before passing it to curl (with `--proto`, `--`
+/// and `--resolve`). Returns the validated URL together with the resolved
+/// socket addresses so the caller can pin curl to them and prevent DNS
+/// rebinding between validation and connection.
+pub async fn validate_ftp_target(raw: &str) -> Result<(Url, Vec<SocketAddr>), NetSecurityError> {
     if raw.starts_with('-') {
         return Err(NetSecurityError::bad_request("Invalid FTP URL"));
     }
@@ -448,17 +462,22 @@ pub async fn validate_ftp_target(raw: &str) -> Result<Url, NetSecurityError> {
     if !is_allowed_ftp_scheme(&url) {
         return Err(NetSecurityError::bad_request("Unsupported FTP URL scheme"));
     }
-    let _addrs = resolve_public_addrs(&url).await?;
-    Ok(url)
+    let addrs = resolve_public_addrs(&url).await?;
+    Ok((url, addrs))
 }
 
 /// Validates a media URL passed to ffmpeg for casting/transcoding.
 /// Allows only `http`/`https` pointing to either public hosts or this server's
 /// own loopback `base_url` origin (so local torrent playback still works).
+///
+/// Returns the validated URL and the resolved socket addresses. For external
+/// URLs the caller must route FFmpeg through `PinnedHttpProxy` (constructed
+/// from these addrs) so FFmpeg cannot be redirected by a second DNS lookup.
+/// Same-origin local URLs return an empty address list and need no proxy.
 pub async fn validate_media_input_url(
     raw: &str,
     server_base_url: &str,
-) -> Result<Url, NetSecurityError> {
+) -> Result<(Url, Vec<SocketAddr>), NetSecurityError> {
     if raw.starts_with('-') {
         return Err(NetSecurityError::bad_request("Invalid media URL"));
     }
@@ -471,10 +490,10 @@ pub async fn validate_media_input_url(
     if let Ok(base) = Url::parse(server_base_url)
         && same_origin(&url, &base)
     {
-        return Ok(url);
+        return Ok((url, Vec::new()));
     }
-    let _addrs = resolve_public_addrs(&url).await?;
-    Ok(url)
+    let addrs = resolve_public_addrs(&url).await?;
+    Ok((url, addrs))
 }
 
 /// Parses a `SHA256SUMS` text manifest for an exact filename match.

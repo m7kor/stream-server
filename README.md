@@ -1,261 +1,172 @@
 # Stream Server
 
-<div align="center">
+**Open-source torrent streaming engine — a hardened, embeddable alternative to Stremio's closed-source `server.js`.**
 
-**🚀 Open Source Torrent Streaming Engine**
+This repository is a fork of [stremio-native/stream-server](https://github.com/stremio-native/stream-server)
+(originally by [perpetus](https://github.com/perpetus)) maintained by
+[m7kor](https://github.com/m7kor). It is the streaming server embedded in
+[RustyStremio](https://github.com/m7kor/RustyStremio) and also ships as a
+standalone desktop server.
 
-*A modern, high-performance alternative to Stremio's closed-source `server.js`*
-
-[![Release Build](https://github.com/perpetus/stream-server/actions/workflows/release.yml/badge.svg)](https://github.com/perpetus/stream-server/actions/workflows/release.yml)
-[![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
-[![Open Source](https://img.shields.io/badge/Open%20Source-✓-brightgreen?style=flat-square)](https://github.com/perpetus/stream-server)
-
-</div>
-
----
-
-## 💡 About
-
-Stream Server is a **fully open-source** replacement for Stremio's proprietary `server.js`. While Stremio's streaming backend remains closed-source, this project provides complete transparency, community-driven development, and the freedom to run your streaming engine locally on your own terms.
-
-**Built in Rust** for maximum performance, minimal memory footprint, and rock-solid reliability.
-
-### Projects using Stream Server
-
-* **[stremio-native](https://github.com/perpetus/stremio-native)**: The recommended way to use Stream Server as a complete desktop application. It integrates the server directly with a native Stremio client and player. **Stremio Native is still in the early stages of development, so expect incomplete features and breaking changes.**
-* **[stremio-android](https://github.com/perpetus/stremio-android)**: A native Kotlin/Compose Stremio client app for Android that integrates `stream-server` as a local JNI library/service for high-performance torrent streaming.
+Built in Rust (Axum) with a pluggable torrent engine (`libtorrent` or pure-Rust
+`librqbit`), FFmpeg-backed HLS transcoding, archive/NZB streaming, subtitle
+handling, and a security model designed for embedded desktop apps.
 
 ---
 
-## 🌟 Why Stream Server?
+## Highlights
 
-| Feature | Stream Server | Stremio server.js |
-|---------|--------------|-------------------|
-| **Open Source** | ✅ **Yes** (MIT License) | ❌ Closed source |
-| **Performance** | ⚡ Native Rust | Node.js overhead |
-| **Memory Usage** | ~50MB | ~200MB+ |
-| **Control** | ✅ Full local control | ⚠️ Limited |
-| **Customizable** | ✅ Fork & modify | ❌ No access |
-| **HLS Transcoding** | ✅ Built-in | ✅ |
-| **Seekable Streams** | ✅ Instant | ⚠️ Variable |
-| **Archive Streaming** | ✅ RAR/ZIP/7Z | ✅ |
-
-> **Seamless Migration**: Drop-in compatible with existing Stremio setups. Same API endpoints, same functionality — just faster and open source.
-
----
-
-## ✨ Features
-
-### Core Streaming
-- **🚀 High Performance**: Native Rust with optional C++ libtorrent backend
-- **📺 HLS Transcoding**: Real-time video transcoding via FFmpeg (master.m3u8, stream.m3u8)
-- **🔧 Multiple Backends**: `librqbit` (pure Rust) or `libtorrent` (battle-tested C++)
-- **📡 HTTP Range Requests**: Full support for instant seeking
-
-### Media Support
-- **📝 Subtitle Extraction**: Automatic detection, OpenSubtitles hash calculation
-- **🎬 Video Probing**: FFprobe integration for track analysis
-- **📦 Archive Streaming**: Direct playback from RAR, ZIP, 7Z, TAR archives
-
-### API Compatibility
-- **🔌 Stats API**: `/stats.json` for server status and torrent info
-- **🌐 Network Info**: `/network-info` endpoint for interface discovery
-- **💓 Heartbeat**: `/heartbeat` for health checks
-- **⚙️ Settings**: Runtime-configurable via `/settings`
-- **🔒 BitTorrent Privacy Controls**: DHT, PeX, LSD, encryption, interface binding, ports, and proxy settings. See [BitTorrent Settings](docs/bittorrent-settings.md).
+- **Two torrent backends**: `libtorrent` (default, battle-tested C++) and
+  `librqbit` (pure Rust fallback) behind one `enginefs` abstraction. The
+  librqbit backend streams torrents but treats live torrent-setting updates
+  and playback-focus controls as no-ops; use `libtorrent` for full behavior.
+- **Playback-only lifecycle**: seeding is disabled in this fork. Idle torrent
+  engines pause promptly and are removed after 90 seconds; downloads are
+  bounded by the configured cache budget.
+- **Embeddable in-process**: `ServerConfig::embedded()` + `start()` runs the
+  server on its own thread and runtime, reports the bound address (including
+  ephemeral ports), and shuts down cleanly. See [docs/embedding.md](docs/embedding.md).
+- **Security-first defaults**: loopback-only binding, DNS-rebinding and
+  cross-site request protection, per-run auth token, default-deny route
+  allowlist, SSRF-guarded URL fetching with pinned DNS, bounded archive
+  extraction, sanitized HLS playlists, and subprocess timeouts. See
+  [docs/security.md](docs/security.md).
+- **Streaming & media**: HTTP Range requests, HLS transcoding (`/hlsv2`),
+  FFmpeg hardware-acceleration probing, subtitle extraction and proxying,
+  read-only sidecar subtitles.
+- **Beyond torrents**: RAR/ZIP/7Z/TAR/TGZ streaming, NZB/NNTP streaming,
+  direct URL proxy, YouTube trailers via `yt-dlp`, local add-on catalog,
+  Chromecast/SSDP casting helpers.
+- **Operations**: `/diagnostics/*` logs and memory/stream snapshots, cache
+  summary/purge API, `/update/*` with optional Ed25519 release signature
+  verification (`STREMIO_UPDATE_PUBLIC_KEY` at build time).
+- **RustyStremio compatibility**: this repository is the single source of
+  truth for the server that RustyStremio embeds (`server-connector`,
+  `core-env` in-process router, `state_generation()` cache invalidation).
 
 ---
 
-## 📦 Installation
-
-### Pre-built Binaries
-
-Download from [Releases](https://github.com/perpetus/stream-server/releases):
-
-| Platform | Download |
-|----------|----------|
-| Windows (portable) | [Download EXE](https://github.com/perpetus/stream-server/releases/latest/download/stream-server-windows-amd64.exe) |
-| Windows settings GUI | [Download EXE](https://github.com/perpetus/stream-server/releases/latest/download/stream-server-settings-windows-amd64.exe) |
-| Windows installer | [Download MSI](https://github.com/perpetus/stream-server/releases/latest/download/stream-server-windows-amd64.msi) |
-| Debian / Ubuntu | [Download DEB](https://github.com/perpetus/stream-server/releases/latest/download/stream-server-linux-amd64.deb) |
-| Linux (portable) | [Download binary](https://github.com/perpetus/stream-server/releases/latest/download/stream-server-linux-amd64) |
-| Linux settings GUI | [Download binary](https://github.com/perpetus/stream-server/releases/latest/download/stream-server-settings-linux-amd64) |
-| Linux (AppImage) | [Download AppImage](https://github.com/perpetus/stream-server/releases/latest/download/stream-server-linux-amd64.AppImage) |
-| Arch Linux | [Download package](https://github.com/perpetus/stream-server/releases/latest/download/stream-server-arch-x86_64.pkg.tar.zst) |
-| Checksums and all assets | [View latest release](https://github.com/perpetus/stream-server/releases/latest) |
-
-### Build from Source
+## Quick start
 
 ```bash
-# Default build (librqbit - recommended)
-cargo build --release
-
-# With libtorrent backend (advanced)
-cargo build --release --features libtorrent --no-default-features
-```
-
----
-
-## 🚀 Quick Start
-
-```bash
-# Run the server
-./stream-server
-
-# Or with cargo
+# Standalone binary (default features: libtorrent + desktop tray)
 cargo run --release -p server
+
+# Headless, no tray
+cargo run --release -p server -- --no-tray
+
+# Pure-Rust backend, no desktop tray (e.g. servers or embedding)
+cargo run --release -p server --no-default-features --features librqbit -- --no-tray
 ```
 
-The server starts on `http://localhost:11470` by default (compatible with standard streaming server port).
+The server listens on `http://127.0.0.1:11470` by default (HTTPS `12470`).
 
----
+### Standalone authentication
 
-## 🔧 Build Instructions
-
-<details>
-<summary><b>🐧 Arch Linux</b></summary>
+Standalone binaries generate a 256-bit token on first start and persist it in
+`<config>/stremio-server/auth-token` (owner-only permissions on Unix). Every
+route except the read-only playback/subtitle allowlist requires it:
 
 ```bash
-sudo pacman -S rustup
-rustup default stable
-
-# For libtorrent backend
-sudo pacman -S libtorrent-rasterbar boost pkg-config
+curl -H "x-stremio-token: $(cat ~/.config/stremio-server/auth-token)" \
+  http://127.0.0.1:11470/settings
+# or: Authorization: Bearer <token>
 ```
 
-</details>
+- `STREMIO_SERVER_AUTH_TOKEN` — use a specific token instead of the persisted one.
+- `STREMIO_SERVER_ALLOW_LAN=1` — bind `0.0.0.0` and require the token on every
+  route except `/heartbeat` (ignored unless a token is configured).
 
-<details>
-<summary><b>🐧 Ubuntu / Debian</b></summary>
+Embedded callers pass their own per-run token via `ServerConfig::auth_token`.
+Embedded configs never read these environment variables and never write the
+token to disk.
+
+---
+
+## Embedding
+
+```toml
+[dependencies]
+stream-server = { git = "https://github.com/m7kor/stream-server", package = "server", default-features = false, features = ["libtorrent"] }
+```
+
+```rust
+let handle = stream_server::start(stream_server::ServerConfig {
+    http_addr: ([127, 0, 0, 1], 0).into(),
+    config_dir: Some(config_dir),
+    cache_dir: Some(cache_dir),
+    auth_token: Some(per_run_token),
+    ..stream_server::ServerConfig::embedded()
+})?;
+
+let base_url = format!("http://{}", handle.http_addr());
+// ... use the server ...
+handle.shutdown()?;
+handle.join()?;
+```
+
+Full contract (feature flags, lifecycle, router caching with
+`state_generation()`, auth flow, diagnostics): [docs/embedding.md](docs/embedding.md).
+
+### Cargo features
+
+| Feature | Default | Effect |
+|---|---|---|
+| `libtorrent` | yes | libtorrent C++ backend via `bindings/libtorrent-sys` |
+| `librqbit` | no | pure-Rust backend (select at least one engine) |
+| `tray` | yes | desktop tray, `tao`, `tray-icon`, `settings-gui`; not needed by embedders |
+
+Embedders should use `default-features = false` and pick the backend plus
+`tray` only if they want the standalone desktop shell.
+
+---
+
+## Build requirements
+
+- Rust stable (edition 2024).
+- FFmpeg/ffprobe on `PATH` for HLS transcoding (not required for direct
+  streaming or the `librqbit` minimal build; standalone enables ffmpeg setup).
+- `libtorrent` backend: `libtorrent-rasterbar` + Boost headers, or on Windows
+  the vcpkg triplet `x64-windows-v3-static-md-release` (see `.cargo/config.toml`
+  and `vcpkg.json`). The `librqbit` backend needs no system torrent library.
 
 ```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source ~/.cargo/env
+# Linux (Debian/Ubuntu) for libtorrent
+sudo apt install build-essential pkg-config libssl-dev libtorrent-rasterbar-dev libboost-all-dev
 
-sudo apt update
-sudo apt install build-essential pkg-config libssl-dev
-
-# For libtorrent backend
-sudo apt install libtorrent-rasterbar-dev libboost-all-dev
-```
-
-</details>
-
-<details>
-<summary><b>🐧 Fedora / RHEL</b></summary>
-
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source ~/.cargo/env
-
-sudo dnf install gcc gcc-c++ pkg-config openssl-devel
-
-# For libtorrent backend
-sudo dnf install rb_libtorrent-devel boost-devel
-```
-
-</details>
-
-<details>
-<summary><b>🍎 macOS</b></summary>
-
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source ~/.cargo/env
-
-# For libtorrent backend
-brew install libtorrent-rasterbar boost pkg-config
-```
-
-</details>
-
-<details>
-<summary><b>🪟 Windows</b></summary>
-
-```powershell
-# 1. Install Rust from https://rustup.rs
-# 2. Install Visual Studio Build Tools with "Desktop development with C++"
-# 3. For libtorrent, use vcpkg with the repository's v3 triplet:
-git clone https://github.com/microsoft/vcpkg
-.\vcpkg\bootstrap-vcpkg.bat
-.\vcpkg\vcpkg install `
-  --triplet=x64-windows-v3-static-md-release `
-  --overlay-triplets="$PWD\triplets" `
-  --overlay-ports="$PWD\vcpkg-overlays"
-```
-
-The v3 `static-md` triplet keeps libtorrent static, compiles native release
-objects with `/arch:AVX2`, and uses the dynamic MSVC runtime (`/MD`). This
-matches the repository's x86-64-v3 Rust binaries and applications using
-prebuilt Skia binaries.
-
-</details>
-
----
-
-## 📊 Backend Comparison
-
-| Feature | librqbit | libtorrent |
-|---------|----------|------------|
-| **Language** | Pure Rust | C++ via FFI |
-| **Binary Size** | Smaller | Larger |
-| **Maturity** | Newer | Battle-tested |
-| **DHT** | ✅ | ✅ |
-| **uTP** | ✅ | ✅ |
-| **Piece Deadline** | ❌ | ✅ |
-| **Windows Setup** | ✅ Easy | ⚠️ Complex |
-
----
-
-## 📁 Project Structure
-
-```
-stream-server/
-├── server/           # HTTP server and API routes
-├── enginefs/         # Torrent engine abstraction
-│   └── src/backend/
-│       ├── librqbit.rs   # Pure Rust backend
-│       └── libtorrent.rs # Native C++ backend
-└── libtorrent-sys/   # FFI bindings to libtorrent-rasterbar
+# Tests without the libtorrent C++ dependency
+cargo test -p enginefs --no-default-features --features librqbit
+cargo test -p server --no-default-features --features librqbit
 ```
 
 ---
 
-## 🐛 Troubleshooting
+## Documentation
 
-<details>
-<summary><b>libtorrent not found</b></summary>
+- [Embedding guide](docs/embedding.md) — lifecycle, auth, router caching, feature flags.
+- [Security model](docs/security.md) — trust boundaries, token, allowlist, SSRF, limits.
+- [BitTorrent settings](docs/bittorrent-settings.md) — privacy, proxy, interface controls.
+- [Changelog](CHANGELOG.md) — fork history and consolidated hardening work.
 
-```bash
-pkg-config --exists libtorrent-rasterbar && echo "Found" || echo "Not found"
-pkg-config --cflags --libs libtorrent-rasterbar
-```
+## API overview
 
-</details>
+- `GET /heartbeat`, `GET /stats.json`, `GET /network-info`, `GET /device-info`
+- `GET|POST /settings` — runtime settings (JSON)
+- `GET /list`, `GET|POST /create`, `GET /{infoHash}/create`, `GET /{infoHash}/remove`
+- `GET|HEAD /{infoHash}/{fileIdx}` and `/stream/{infoHash}/{fileIdx}` — byte-range playback
+- `GET /{infoHash}/{fileIdx}/subtitles.{vtt,srt,ass,ssa}`, `/subtitlesTracks`, `/opensubHash`
+- `GET /hlsv2/...` — HLS playlists/segments and transcoding controls
+- `GET /proxy?...`, `/proxy/...` — SSRF-guarded upstream fetch proxy
+- `GET /rar|zip|7zip|tar|tgz/...`, `/nzb/...`, `/yt/{id}` — archive, Usenet, YouTube streams
+- `GET /local-addon/...` — local library add-on
+- `GET /cache/summary`, `POST /cache/purge`
+- `GET /diagnostics/{memory,streams,crashes,logs,logs/current,export}`
+- `GET|POST /update/...`
 
-<details>
-<summary><b>Boost not found</b></summary>
+Routes outside the read-only public allowlist require the auth token whenever
+one is configured. See [docs/security.md](docs/security.md).
 
-Install boost development headers:
-- **Arch**: `boost`
-- **Ubuntu**: `libboost-all-dev`
-- **Fedora**: `boost-devel`
-- **macOS**: `brew install boost`
+## License
 
-</details>
-
----
-
-## 📄 License
-
-MIT License - see [LICENSE](LICENSE) for details.
-
----
-
-<p align="center">
-  <b>⭐ Star this repo if you find it useful!</b>
-</p>
-
-## Keywords
-
-`stremio server.js alternative` `open source streaming engine` `torrent streaming` `local streaming` `desktop streaming` `hls transcoding` `rust torrent` `libtorrent` `video streaming server` `media engine` `torrent player` `stream torrents` `stremio alternative` `enginefs` `stremio open source`
+MIT — see [LICENSE](LICENSE). Upstream copyright and license notices are
+preserved.
